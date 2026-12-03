@@ -66,10 +66,12 @@ jobs:
           ascmhl create -h md5 "$T/A001"
           "$W" --journal "$T/j.db" offload "$T/A001" -d "$T/D1" -d "$T/D2" --legacy-mhl --copies 1
           for d in D1 D2; do
-            ascmhl verify "$T/$d/A001"
+            ascmhl-debug verify "$T/$d/A001"
             "$W" verify "$T/$d/A001"
-            ascmhl info "$T/$d/A001" | tee "$T/info.txt"
-            grep -q "transfer" "$T/info.txt" || { echo "no transfer generation"; exit 1; }
+            ls "$T/$d/A001/ascmhl"
+            grep -l "<process>transfer</process>" "$T/$d/A001"/ascmhl/0002_*.mhl
+            # ascmhl appending re-checks every recorded hash and the chain.
+            ascmhl create "$T/$d/A001" -h md5
           done
           # A card that no longer matches its own history must fail (exit 3).
           rm -rf "$T/D3"; mkdir -p "$T/D3"

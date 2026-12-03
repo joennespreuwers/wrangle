@@ -10,7 +10,8 @@ use std::time::Duration;
 use wrangle_core::io::{Io, ReadFile, RealIo, WriteFile};
 use wrangle_core::journal::Journal;
 use wrangle_core::{
-    DestStatus, DestinationState, Event, JobError, JobSpec, Outcome, RunOptions, Stage, VerifyMode,
+    DestStatus, DestinationState, Event, JobControl, JobError, JobSpec, Outcome, RunOptions, Stage,
+    VerifyMode,
 };
 use wrangle_io::AlignedBuf;
 
@@ -60,6 +61,55 @@ fn opts() -> RunOptions {
     }
 }
 
+/// Runs `action` when the copy opens its `at`-th source file (0-based).
+/// Deterministic, unlike acting on a (throttled) progress event, which a
+/// fast machine can finish the whole copy before.
+struct OnOpen {
+    action: Box<dyn Fn() + Send + Sync>,
+    at: u32,
+    opened: AtomicU32,
+}
+
+fn is_source(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == "A002")
+        && !path
+            .components()
+            .any(|c| c.as_os_str() == "SSD_1" || c.as_os_str() == "SSD_2")
+}
+
+impl Io for OnOpen {
+    fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadFile>> {
+        if is_source(path) && self.opened.fetch_add(1, Ordering::SeqCst) == self.at {
+            (self.action)();
+        }
+        RealIo.open_read(path)
+    }
+    fn create_new(&self, path: &Path) -> io::Result<Box<dyn WriteFile>> {
+        RealIo.create_new(path)
+    }
+    fn rename_noreplace(&self, a: &Path, b: &Path) -> io::Result<()> {
+        RealIo.rename_noreplace(a, b)
+    }
+    fn sync_dir(&self, d: &Path) -> io::Result<()> {
+        RealIo.sync_dir(d)
+    }
+}
+
+/// Options whose job pauses when the copy reaches source file `at`.
+fn pausing_opts(at: u32) -> RunOptions {
+    let control = JobControl::new();
+    let c = control.clone();
+    RunOptions {
+        io: Arc::new(OnOpen {
+            action: Box::new(move || c.pause()),
+            at,
+            opened: AtomicU32::new(0),
+        }),
+        control,
+        ..opts()
+    }
+}
+
 fn journal(f: &Fixture) -> Journal {
     Journal::open(&f.dir.path().join("journal/wrangle.db")).unwrap()
 }
@@ -78,22 +128,8 @@ fn assert_copies_identical(f: &Fixture) {
 fn pause_then_resume_finishes_without_recopying_verified_files() {
     let f = fixture();
     let mut j = journal(&f);
-    let o = opts();
-    let control = o.control.clone();
-    let mut on_event = |e: &Event| {
-        if let Event::Progress {
-            stage: Stage::Copy,
-            done_bytes,
-            ..
-        } = e
-        {
-            // Pause roughly a third of the way in.
-            if *done_bytes > 3_000_000 {
-                control.pause();
-            }
-        }
-    };
-    let r1 = wrangle_core::start(&spec(&f), &mut j, &o, &mut on_event).unwrap();
+    // Pause a third of the way in.
+    let r1 = wrangle_core::start(&spec(&f), &mut j, &pausing_opts(2), &mut |_| {}).unwrap();
     assert_eq!(r1.outcome, Outcome::Paused);
     assert_eq!(r1.outcome.exit_code(), 5);
     let written_before = r1
@@ -124,21 +160,7 @@ fn pause_then_resume_finishes_without_recopying_verified_files() {
 fn resume_after_simulated_crash_cleans_temp_files() {
     let f = fixture();
     let mut j = journal(&f);
-    let o = opts();
-    let control = o.control.clone();
-    let mut on_event = |e: &Event| {
-        if let Event::Progress {
-            stage: Stage::Copy,
-            done_bytes,
-            ..
-        } = e
-        {
-            if *done_bytes > 2_000_000 {
-                control.pause();
-            }
-        }
-    };
-    let r1 = wrangle_core::start(&spec(&f), &mut j, &o, &mut on_event).unwrap();
+    let r1 = wrangle_core::start(&spec(&f), &mut j, &pausing_opts(2), &mut |_| {}).unwrap();
     assert_eq!(r1.outcome, Outcome::Paused);
 
     // Simulate a crash mid-write: a leftover temp file, and a final file
@@ -223,29 +245,31 @@ fn one_bad_readback_is_recopied_and_then_verifies() {
     assert_copies_identical(&f);
 }
 
+// "Unplugging" is simulated by renaming the destination folder, which
+// Windows refuses while files in it are open.
+#[cfg_attr(windows, ignore = "cannot rename a folder with open files on Windows")]
 #[test]
 fn lost_destination_leaves_the_others_verified_and_is_resumable() {
     let f = fixture();
     let mut j = journal(&f);
     let lost_root = f.d2.join("A002");
     let parked = f.dir.path().join("parked");
-    let mut unplugged = false;
-    let mut on_event = |e: &Event| {
-        if let Event::Progress {
-            stage: Stage::Copy,
-            done_bytes,
-            ..
-        } = e
-        {
-            if *done_bytes > 2_000_000 && !unplugged {
-                unplugged = true;
-                // "Unplug": move the destination folder away.
-                fs::rename(&lost_root, &parked).unwrap();
-            }
-        }
+    let unplugged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (from, to, flag) = (lost_root.clone(), parked.clone(), Arc::clone(&unplugged));
+    let o = RunOptions {
+        // "Unplug" a third of the way in: move the destination folder away.
+        io: Arc::new(OnOpen {
+            action: Box::new(move || {
+                fs::rename(&from, &to).unwrap();
+                flag.store(true, Ordering::SeqCst);
+            }),
+            at: 2,
+            opened: AtomicU32::new(0),
+        }),
+        ..opts()
     };
-    let r1 = wrangle_core::start(&spec(&f), &mut j, &opts(), &mut on_event).unwrap();
-    assert!(unplugged);
+    let r1 = wrangle_core::start(&spec(&f), &mut j, &o, &mut |_| {}).unwrap();
+    assert!(unplugged.load(Ordering::SeqCst));
     assert_eq!(r1.outcome, Outcome::Partial, "{:#?}", r1.destinations);
     assert_eq!(r1.outcome.exit_code(), 2);
     assert_eq!(r1.destinations[1].state, DestinationState::Lost);
@@ -285,11 +309,7 @@ struct SourceFaults(FlakyReads);
 
 impl Io for SourceFaults {
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadFile>> {
-        let is_source = path.components().any(|c| c.as_os_str() == "A002")
-            && !path
-                .components()
-                .any(|c| c.as_os_str() == "SSD_1" || c.as_os_str() == "SSD_2");
-        if is_source
+        if is_source(path)
             && path.to_string_lossy().ends_with(self.0.suffix)
             && self.0.seen.fetch_add(1, Ordering::SeqCst) < self.0.fail_reads
         {

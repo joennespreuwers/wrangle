@@ -1017,6 +1017,9 @@ mod imp {
     }
 
     pub fn physical_devices(path: &Path) -> io::Result<DeviceSet> {
+        // The volume of a missing path still resolves; refuse it like the
+        // other platforms do.
+        std::fs::metadata(path)?;
         if let Some((server, share)) = network(path) {
             let mut s = DeviceSet::new();
             s.insert(PhysicalDevice::Network { server, share });
