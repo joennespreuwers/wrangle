@@ -900,6 +900,7 @@ mod imp {
     }
 
     pub fn filesystem_type(path: &Path) -> io::Result<FsType> {
+        std::fs::metadata(path)?;
         if network(path).is_some() {
             return Ok(FsType::Smb);
         }
