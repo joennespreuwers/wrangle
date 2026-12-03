@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ascmhldirectory xmlns="urn:ASC:MHL:DIRECTORY:v2.0">
+  <hashlist sequencenr="1">
+    <path>0001_A001_2026-12-03_124034Z.mhl</path>
+    <c4>c43QKt8GxYXKL498bbwBLRkr37HbXYQkLRw2zjz3RuyjkTtRV1Aq5cLVVSsRAT7KNnsfN5nheL12mHR3c5ce9CCXXE</c4>
+  </hashlist>
+  <hashlist sequencenr="2">
+    <path>0002_A001_2026-12-03_124035Z.mhl</path>
+    <c4>c42UPtuUutoaZhHjkH9udD6kU8WjxWXyvy3ekuiRzuJ9rPwkKgvhn9cbtBYXNWDdTXEYUHasANsxX86woH4Dgm4vCr</c4>
+  </hashlist>
+</ascmhldirectory>

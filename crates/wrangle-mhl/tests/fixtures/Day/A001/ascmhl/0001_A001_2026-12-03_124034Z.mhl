@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0">
+  <creatorinfo>
+    <creationdate>2026-12-03T13:40:34+01:00</creationdate>
+    <hostname>dit-cart.local</hostname>
+    <tool version="1.2">ascmhl</tool>
+  </creatorinfo>
+  <processinfo>
+    <process>in-place</process>
+    <roothash>
+      <content>
+        <md5 hashdate="2026-12-03T13:40:34.928864+01:00">d3156d00f50265f0e2f5cb0775d58d99</md5>
+        <xxh64 hashdate="2026-12-03T13:40:34.928866+01:00">e689c8dc156dc900</xxh64>
+      </content>
+      <structure>
+        <md5 hashdate="2026-12-03T13:40:34.928864+01:00">d42e4e832c9df1b7ff90464d9568aedc</md5>
+        <xxh64 hashdate="2026-12-03T13:40:34.928866+01:00">1cf7436988bf52cd</xxh64>
+      </structure>
+    </roothash>
+    <ignore>
+      <pattern>.DS_Store</pattern>
+      <pattern>ascmhl</pattern>
+      <pattern>ascmhl/</pattern>
+    </ignore>
+  </processinfo>
+  <hashes>
+    <hash>
+      <path size="6" lastmodificationdate="2026-12-03T13:40:30+01:00">sub/b.txt</path>
+      <md5 action="original" hashdate="2026-12-03T13:40:34.928660+01:00">591785b794601e212b260e25925636fd</md5>
+      <xxh64 action="original" hashdate="2026-12-03T13:40:34.928689+01:00">71d2dfb69f566eaa</xxh64>
+    </hash>
+    <directoryhash>
+      <path lastmodificationdate="2026-12-03T13:40:30+01:00">sub</path>
+      <content>
+        <md5 hashdate="2026-12-03T13:40:34.928748+01:00">1fbdad40227da4a4d8c9e0407f5670f8</md5>
+        <xxh64 hashdate="2026-12-03T13:40:34.928750+01:00">722f910550449bd9</xxh64>
+      </content>
+      <structure>
+        <md5 hashdate="2026-12-03T13:40:34.928748+01:00">ca36d213a062256b3e2d0836f19e5d7a</md5>
+        <xxh64 hashdate="2026-12-03T13:40:34.928750+01:00">dada57e09b52a284</xxh64>
+      </structure>
+    </directoryhash>
+    <hash>
+      <path size="6" lastmodificationdate="2026-12-03T13:40:30+01:00">a.txt</path>
+      <md5 action="original" hashdate="2026-12-03T13:40:34.928817+01:00">b1946ac92492d2347c6235b4d2611184</md5>
+      <xxh64 action="original" hashdate="2026-12-03T13:40:34.928826+01:00">e4c191d091bd8853</xxh64>
+    </hash>
+  </hashes>
+</hashlist>

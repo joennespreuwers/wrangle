@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0">
+  <creatorinfo>
+    <creationdate>2026-12-03T13:40:35+01:00</creationdate>
+    <hostname>dit-cart.local</hostname>
+    <tool version="1.2">ascmhl</tool>
+  </creatorinfo>
+  <processinfo>
+    <process>in-place</process>
+    <roothash>
+      <content>
+        <xxh64 hashdate="2026-12-03T13:40:35.627783+01:00">12640d781a549973</xxh64>
+      </content>
+      <structure>
+        <xxh64 hashdate="2026-12-03T13:40:35.627783+01:00">5aae728278b3cf0e</xxh64>
+      </structure>
+    </roothash>
+    <ignore>
+      <pattern>.DS_Store</pattern>
+      <pattern>ascmhl</pattern>
+      <pattern>ascmhl/</pattern>
+      <pattern>*.tmp</pattern>
+    </ignore>
+  </processinfo>
+  <hashes>
+    <directoryhash>
+      <path lastmodificationdate="2026-12-03T13:40:34+01:00">A001</path>
+      <content>
+        <xxh64 hashdate="2026-12-03T13:40:35.627141+01:00">e689c8dc156dc900</xxh64>
+      </content>
+      <structure>
+        <xxh64 hashdate="2026-12-03T13:40:35.627141+01:00">1cf7436988bf52cd</xxh64>
+      </structure>
+    </directoryhash>
+    <hash>
+      <path size="4" lastmodificationdate="2026-12-03T13:40:30+01:00">top.txt</path>
+      <xxh64 action="original" hashdate="2026-12-03T13:40:35.627749+01:00">c6eeb8848796f410</xxh64>
+    </hash>
+  </hashes>
+  <references>
+    <hashlistreference>
+      <path>A001/ascmhl/0002_A001_2026-12-03_124035Z.mhl</path>
+      <c4>c42UPtuUutoaZhHjkH9udD6kU8WjxWXyvy3ekuiRzuJ9rPwkKgvhn9cbtBYXNWDdTXEYUHasANsxX86woH4Dgm4vCr</c4>
+    </hashlistreference>
+  </references>
+</hashlist>
