@@ -8,8 +8,12 @@
 //! `platform` modules at the bottom; the public API is identical everywhere.
 
 mod buf;
+mod device;
 
 pub use buf::{AlignedBuf, BufPool, PooledBuf, ALIGN};
+pub use device::{
+    filesystem_type, physical_devices, same_physical, DeviceSet, FsType, PhysicalDevice,
+};
 
 use serde::Serialize;
 use std::fs::File;
