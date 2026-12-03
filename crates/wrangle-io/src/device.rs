@@ -1,0 +1,1196 @@
+//! Physical device identity (plan §3.7).
+//!
+//! A card is SAFE TO FORMAT only when verified copies exist on N distinct
+//! *physical* devices. A volume id (`st_dev`, volume serial) is not enough:
+//! two partitions, two APFS volumes in one container, or two LVM volumes on
+//! one disk all have different volume ids but die together.
+//!
+//! [`physical_devices`] maps a path to the set of physical devices that hold
+//! it (an APFS container, LVM volume or md array can span several), and
+//! [`same_physical`] decides whether two destinations share any of them. The
+//! rule is conservative: when identity can't be established the result is
+//! [`PhysicalDevice::Unknown`], and two sets that both contain `Unknown`
+//! count as the same device.
+//!
+//! Disk images (`hdiutil`, Linux loop devices, mounted VHDs) show up as their
+//! own device; this module does not follow them to the disk that holds the
+//! image file.
+
+use serde::Serialize;
+use std::collections::BTreeSet;
+use std::io;
+use std::path::Path;
+
+/// One physical device a path lives on.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PhysicalDevice {
+    /// A local disk (whole disk, never a partition or volume).
+    Disk {
+        /// Stable identity: `serial:…`, `wwid:…`, `uuid:…`, or, when the
+        /// device reports none, `bsd:…` / `dev:…` / `drive:…` (the OS name,
+        /// only stable while the disk stays attached).
+        id: String,
+        /// macOS BSD name of the whole disk (`disk4`), Linux kernel name
+        /// (`sda`, `nvme0n1`), Windows `PhysicalDriveN`.
+        bsd_or_kernel_name: String,
+        /// Spinning disk? `None` when the OS doesn't say.
+        rotational: Option<bool>,
+        /// Removable or ejectable media? `None` when the OS doesn't say.
+        removable: Option<bool>,
+    },
+    /// A network share. Shares on the same server count as one device.
+    Network { server: String, share: String },
+    /// Identity could not be established. Conservative: same as any other
+    /// `Unknown`.
+    Unknown { hint: String },
+}
+
+/// The set of physical devices a path lives on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct DeviceSet(BTreeSet<PhysicalDevice>);
+
+impl DeviceSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, d: PhysicalDevice) -> bool {
+        self.0.insert(d)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &PhysicalDevice> {
+        self.0.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// True if any member is [`PhysicalDevice::Unknown`], or the set is empty
+    /// (an empty set proves nothing, so it is treated as unknown).
+    pub fn has_unknown(&self) -> bool {
+        self.0.is_empty()
+            || self
+                .0
+                .iter()
+                .any(|d| matches!(d, PhysicalDevice::Unknown { .. }))
+    }
+
+    fn unknown(hint: impl Into<String>) -> Self {
+        let mut s = Self::new();
+        s.insert(PhysicalDevice::Unknown { hint: hint.into() });
+        s
+    }
+}
+
+impl FromIterator<PhysicalDevice> for DeviceSet {
+    fn from_iter<I: IntoIterator<Item = PhysicalDevice>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl<'a> IntoIterator for &'a DeviceSet {
+    type Item = &'a PhysicalDevice;
+    type IntoIter = std::collections::btree_set::Iter<'a, PhysicalDevice>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+/// Filesystem of the volume a path lives on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsType {
+    Apfs,
+    Hfs,
+    Exfat,
+    /// FAT12/16/32 (`msdos` on macOS, `vfat` on Linux).
+    Fat,
+    Ntfs,
+    Ext4,
+    Smb,
+    Nfs,
+    Other(String),
+}
+
+impl FsType {
+    /// Maps an OS filesystem name (macOS `f_fstypename`, Linux mountinfo
+    /// type, Windows `GetVolumeInformationW` name) to an [`FsType`].
+    pub fn from_os_name(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "apfs" => Self::Apfs,
+            "hfs" | "hfsplus" => Self::Hfs,
+            "exfat" => Self::Exfat,
+            "msdos" | "vfat" | "fat" | "fat12" | "fat16" | "fat32" => Self::Fat,
+            "ntfs" | "ntfs3" => Self::Ntfs,
+            "ext4" => Self::Ext4,
+            "smbfs" | "cifs" | "smb3" | "smb2" => Self::Smb,
+            "nfs" | "nfs4" => Self::Nfs,
+            _ => Self::Other(name.to_string()),
+        }
+    }
+}
+
+/// The physical devices that hold `path`. `path` must exist.
+pub fn physical_devices(path: &Path) -> io::Result<DeviceSet> {
+    imp::physical_devices(path)
+}
+
+/// The filesystem type of the volume that holds `path`. `path` must exist.
+pub fn filesystem_type(path: &Path) -> io::Result<FsType> {
+    imp::filesystem_type(path)
+}
+
+/// True if `a` and `b` share a physical device, or if both contain
+/// [`PhysicalDevice::Unknown`] (unknown identity is never proof of a
+/// distinct device). Two network shares on the same server overlap.
+pub fn same_physical(a: &DeviceSet, b: &DeviceSet) -> bool {
+    if a.has_unknown() && b.has_unknown() {
+        return true;
+    }
+    a.iter().any(|x| b.iter().any(|y| overlaps(x, y)))
+}
+
+fn overlaps(x: &PhysicalDevice, y: &PhysicalDevice) -> bool {
+    use PhysicalDevice::*;
+    match (x, y) {
+        (
+            Disk {
+                id: ia,
+                bsd_or_kernel_name: na,
+                ..
+            },
+            Disk {
+                id: ib,
+                bsd_or_kernel_name: nb,
+                ..
+            },
+        ) => ia == ib || (!na.is_empty() && na == nb),
+        (Network { server: sa, .. }, Network { server: sb, .. }) => sa.eq_ignore_ascii_case(sb),
+        (Unknown { .. }, Unknown { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Splits a network mount source into `(server, share)`.
+///
+/// Handles `//[domain;][user@]server[:port]/share/...` (SMB, AFP),
+/// `\\server\share`, `scheme://[user@]server/share` (WebDAV, smb://) and
+/// `server:/export` (NFS, including `[ipv6]:/export`).
+#[cfg_attr(windows, allow(dead_code))]
+fn parse_network_source(src: &str) -> (String, String) {
+    let src = src.trim();
+    let rest = if let Some(i) = src.find("://") {
+        Some(&src[i + 3..])
+    } else if src.starts_with("//") || src.starts_with("\\\\") {
+        Some(src.trim_start_matches(['/', '\\']))
+    } else {
+        None
+    };
+    if let Some(rest) = rest {
+        let (auth, share) = match rest.find(['/', '\\']) {
+            Some(i) => (&rest[..i], &rest[i + 1..]),
+            None => (rest, ""),
+        };
+        let host = auth.rsplit('@').next().unwrap_or(auth);
+        let host = strip_port(host);
+        let share = share.split(['/', '\\']).next().unwrap_or("");
+        return (host.to_ascii_lowercase(), share.to_string());
+    }
+    // NFS: server:/export, [v6addr]:/export
+    if let Some(stripped) = src.strip_prefix('[') {
+        if let Some(end) = stripped.find(']') {
+            let host = &stripped[..end];
+            let export = stripped[end + 1..].trim_start_matches(':');
+            return (host.to_ascii_lowercase(), export.to_string());
+        }
+    }
+    if let Some(i) = src.find(":/") {
+        return (src[..i].to_ascii_lowercase(), src[i + 1..].to_string());
+    }
+    (src.to_ascii_lowercase(), String::new())
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn strip_port(host: &str) -> &str {
+    match host.rfind(':') {
+        Some(i)
+            if host[i + 1..].bytes().all(|b| b.is_ascii_digit()) && !host[..i].contains(':') =>
+        {
+            &host[..i]
+        }
+        _ => host,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux mountinfo parsing (pure, so it is unit-tested on every platform)
+// ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MountInfo {
+    major: u32,
+    minor: u32,
+    mount_point: String,
+    fstype: String,
+    source: String,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
+    text.lines()
+        .filter_map(|line| {
+            // id parent major:minor root mount_point opts [optional...] - fstype source superopts
+            let (pre, post) = line.split_once(" - ")?;
+            let pre: Vec<&str> = pre.split(' ').collect();
+            let post: Vec<&str> = post.split(' ').collect();
+            let (major, minor) = pre.get(2)?.split_once(':')?;
+            Some(MountInfo {
+                major: major.parse().ok()?,
+                minor: minor.parse().ok()?,
+                mount_point: unescape_mountinfo(pre.get(4)?),
+                fstype: (*post.first()?).to_string(),
+                source: unescape_mountinfo(post.get(1).copied().unwrap_or("")),
+            })
+        })
+        .collect()
+}
+
+/// mountinfo escapes space, tab, newline and backslash as `\ooo`.
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mountinfo(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            let v = (b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0');
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Picks the mount for a file: same device number and the longest mount
+/// point that is a prefix of `path` (several mounts may share a device, e.g.
+/// bind mounts). Falls back to the longest prefix on any device.
+#[cfg(any(target_os = "linux", test))]
+fn pick_mount<'a>(
+    mounts: &'a [MountInfo],
+    major: u32,
+    minor: u32,
+    path: &Path,
+) -> Option<&'a MountInfo> {
+    let is_prefix = |m: &MountInfo| path.starts_with(&m.mount_point);
+    let longest =
+        |it: &mut dyn Iterator<Item = &'a MountInfo>| it.max_by_key(|m| m.mount_point.len());
+    longest(
+        &mut mounts
+            .iter()
+            .filter(|m| m.major == major && m.minor == minor && is_prefix(m)),
+    )
+    .or_else(|| {
+        longest(
+            &mut mounts
+                .iter()
+                .filter(|m| m.major == major && m.minor == minor),
+        )
+    })
+    .or_else(|| longest(&mut mounts.iter().filter(|m| is_prefix(m))))
+}
+
+// ---------------------------------------------------------------------------
+// macOS: statfs -> BSD name -> IOKit registry walk
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+    use std::collections::HashSet;
+    use std::ffi::{c_char, c_void, CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    type CFTypeRef = *const c_void;
+    type CFIndex = isize;
+    type IoObject = u32;
+
+    const UTF8: u32 = 0x0800_0100;
+    const ITERATE_RECURSIVELY: u32 = 1;
+    const ITERATE_PARENTS: u32 = 2;
+    const PLANE: &CStr = c"IOService";
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFBooleanGetValue(b: CFTypeRef) -> u8;
+        fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+        fn CFStringCreateWithCString(alloc: CFTypeRef, s: *const c_char, enc: u32) -> CFTypeRef;
+        fn CFStringGetLength(s: CFTypeRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(len: CFIndex, enc: u32) -> CFIndex;
+        fn CFStringGetCString(s: CFTypeRef, buf: *mut c_char, size: CFIndex, enc: u32) -> u8;
+    }
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOBSDNameMatching(main_port: u32, options: u32, bsd_name: *const c_char) -> *mut c_void;
+        fn IOServiceGetMatchingService(main_port: u32, matching: *mut c_void) -> IoObject;
+        fn IORegistryEntryGetParentIterator(
+            entry: IoObject,
+            plane: *const c_char,
+            it: *mut IoObject,
+        ) -> i32;
+        fn IOIteratorNext(it: IoObject) -> IoObject;
+        fn IOObjectRelease(o: IoObject) -> i32;
+        fn IOObjectConformsTo(o: IoObject, class: *const c_char) -> i32;
+        fn IORegistryEntryCreateCFProperty(
+            entry: IoObject,
+            key: CFTypeRef,
+            alloc: CFTypeRef,
+            options: u32,
+        ) -> CFTypeRef;
+        fn IORegistryEntrySearchCFProperty(
+            entry: IoObject,
+            plane: *const c_char,
+            key: CFTypeRef,
+            alloc: CFTypeRef,
+            options: u32,
+        ) -> CFTypeRef;
+        fn IORegistryEntryGetRegistryEntryID(entry: IoObject, id: *mut u64) -> i32;
+    }
+
+    /// Owned IOKit object reference.
+    struct Obj(IoObject);
+    impl Drop for Obj {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: we own one reference.
+                unsafe { IOObjectRelease(self.0) };
+            }
+        }
+    }
+
+    /// Owned CoreFoundation reference (create rule).
+    struct Cf(CFTypeRef);
+    impl Drop for Cf {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: we own one reference.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    fn cfstr(s: &CStr) -> Cf {
+        // SAFETY: valid NUL-terminated UTF-8.
+        Cf(unsafe { CFStringCreateWithCString(std::ptr::null(), s.as_ptr(), UTF8) })
+    }
+
+    /// Reads a borrowed CFString. Returns None for other types.
+    fn cf_string(v: CFTypeRef) -> Option<String> {
+        // SAFETY: v is a valid CF object or null (checked).
+        unsafe {
+            if v.is_null() || CFGetTypeID(v) != CFStringGetTypeID() {
+                return None;
+            }
+            let max = CFStringGetMaximumSizeForEncoding(CFStringGetLength(v), UTF8) + 1;
+            let mut buf = vec![0 as c_char; max as usize];
+            if CFStringGetCString(v, buf.as_mut_ptr(), max, UTF8) == 0 {
+                return None;
+            }
+            Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
+        }
+    }
+
+    fn cf_bool(v: CFTypeRef) -> Option<bool> {
+        // SAFETY: v is a valid CF object or null (checked).
+        unsafe {
+            if v.is_null() || CFGetTypeID(v) != CFBooleanGetTypeID() {
+                return None;
+            }
+            Some(CFBooleanGetValue(v) != 0)
+        }
+    }
+
+    /// Borrowed lookup in a CFDictionary.
+    fn dict_get(dict: CFTypeRef, key: &CStr) -> CFTypeRef {
+        // SAFETY: dict is valid (type checked), key lives for the call.
+        unsafe {
+            if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+                return std::ptr::null();
+            }
+            let k = cfstr(key);
+            CFDictionaryGetValue(dict, k.0)
+        }
+    }
+
+    fn prop(o: &Obj, key: &CStr) -> Cf {
+        let k = cfstr(key);
+        // SAFETY: valid registry entry and key.
+        Cf(unsafe { IORegistryEntryCreateCFProperty(o.0, k.0, std::ptr::null(), 0) })
+    }
+
+    /// Searches `key` on `o` and then its ancestors.
+    fn search_up(o: &Obj, key: &CStr) -> Cf {
+        let k = cfstr(key);
+        // SAFETY: valid registry entry, plane and key.
+        Cf(unsafe {
+            IORegistryEntrySearchCFProperty(
+                o.0,
+                PLANE.as_ptr(),
+                k.0,
+                std::ptr::null(),
+                ITERATE_RECURSIVELY | ITERATE_PARENTS,
+            )
+        })
+    }
+
+    fn is_media(o: &Obj) -> bool {
+        // SAFETY: valid entry, valid class name.
+        unsafe { IOObjectConformsTo(o.0, c"IOMedia".as_ptr()) != 0 }
+    }
+
+    fn entry_id(o: &Obj) -> u64 {
+        let mut id = 0;
+        // SAFETY: valid entry and out pointer.
+        unsafe { IORegistryEntryGetRegistryEntryID(o.0, &mut id) };
+        id
+    }
+
+    fn parents(o: &Obj) -> Vec<Obj> {
+        let mut it: IoObject = 0;
+        // SAFETY: valid entry, plane and out pointer.
+        if unsafe { IORegistryEntryGetParentIterator(o.0, PLANE.as_ptr(), &mut it) } != 0 {
+            return Vec::new();
+        }
+        let it = Obj(it);
+        let mut out = Vec::new();
+        loop {
+            // SAFETY: valid iterator; returns an owned reference or 0.
+            let p = unsafe { IOIteratorNext(it.0) };
+            if p == 0 {
+                break;
+            }
+            out.push(Obj(p));
+        }
+        out
+    }
+
+    /// The nearest IOMedia objects above `o` along every parent path.
+    fn media_above(o: &Obj, seen: &mut HashSet<u64>) -> Vec<Obj> {
+        let mut found = Vec::new();
+        let mut stack = parents(o);
+        while let Some(p) = stack.pop() {
+            if !seen.insert(entry_id(&p)) {
+                continue;
+            }
+            if is_media(&p) {
+                found.push(p);
+            } else {
+                stack.extend(parents(&p));
+            }
+        }
+        found
+    }
+
+    /// Topmost IOMedia objects (whole physical disks) under `o`. Walking up
+    /// from an APFS volume passes its container and reaches every physical
+    /// store's whole disk; a disk image's whole disk has no IOMedia above it.
+    fn physical_wholes(start: Obj) -> Vec<Obj> {
+        let mut seen = HashSet::new();
+        seen.insert(entry_id(&start));
+        let mut out = Vec::new();
+        let mut work = vec![start];
+        while let Some(m) = work.pop() {
+            let above = media_above(&m, &mut seen);
+            if above.is_empty() {
+                out.push(m);
+            } else {
+                work.extend(above);
+            }
+        }
+        out
+    }
+
+    fn describe(whole: &Obj) -> PhysicalDevice {
+        let bsd = cf_string(prop(whole, c"BSD Name").0).unwrap_or_default();
+        let removable = cf_bool(prop(whole, c"Removable").0);
+        let ejectable = cf_bool(prop(whole, c"Ejectable").0);
+        let removable = match (removable, ejectable) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(false) || b.unwrap_or(false)),
+        };
+        let chars = search_up(whole, c"Device Characteristics");
+        let serial = cf_string(dict_get(chars.0, c"Serial Number"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let rotational = match cf_string(dict_get(chars.0, c"Medium Type")).as_deref() {
+            Some("Rotational") => Some(true),
+            Some("Solid State") => Some(false),
+            _ => None,
+        };
+        let uuid = cf_string(prop(whole, c"UUID").0).filter(|s| !s.is_empty());
+        let id = match (serial, uuid) {
+            (Some(s), _) => format!("serial:{s}"),
+            (None, Some(u)) => format!("uuid:{u}"),
+            (None, None) => format!("bsd:{bsd}"),
+        };
+        PhysicalDevice::Disk {
+            id,
+            bsd_or_kernel_name: bsd,
+            rotational,
+            removable,
+        }
+    }
+
+    struct Statfs {
+        fstype: String,
+        from: String,
+    }
+
+    fn statfs(path: &Path) -> io::Result<Statfs> {
+        let c = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: valid C string and out pointer.
+        if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the kernel NUL-terminates both fields.
+        let s = |a: &[c_char]| {
+            unsafe { CStr::from_ptr(a.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        Ok(Statfs {
+            fstype: s(&st.f_fstypename),
+            from: s(&st.f_mntfromname),
+        })
+    }
+
+    pub fn filesystem_type(path: &Path) -> io::Result<FsType> {
+        Ok(FsType::from_os_name(&statfs(path)?.fstype))
+    }
+
+    pub fn physical_devices(path: &Path) -> io::Result<DeviceSet> {
+        let st = statfs(path)?;
+        if matches!(st.fstype.as_str(), "smbfs" | "nfs" | "afpfs" | "webdav") {
+            let (server, share) = parse_network_source(&st.from);
+            let mut s = DeviceSet::new();
+            s.insert(PhysicalDevice::Network { server, share });
+            return Ok(s);
+        }
+        let Some(bsd) = st.from.strip_prefix("/dev/") else {
+            return Ok(DeviceSet::unknown(format!("{} {}", st.fstype, st.from)));
+        };
+        let Ok(c) = CString::new(bsd) else {
+            return Ok(DeviceSet::unknown(st.from));
+        };
+        // SAFETY: valid C string. IOServiceGetMatchingService consumes the
+        // matching dictionary, even on failure.
+        let media = unsafe {
+            let m = IOBSDNameMatching(0, 0, c.as_ptr());
+            if m.is_null() {
+                0
+            } else {
+                IOServiceGetMatchingService(0, m)
+            }
+        };
+        if media == 0 {
+            return Ok(DeviceSet::unknown(format!("no IOMedia for {bsd}")));
+        }
+        let set: DeviceSet = physical_wholes(Obj(media)).iter().map(describe).collect();
+        if set.is_empty() {
+            return Ok(DeviceSet::unknown(format!("no whole disk for {bsd}")));
+        }
+        Ok(set)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux: mountinfo -> major:minor -> /sys/class/block, following slaves/
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::*;
+    use std::collections::HashSet;
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
+
+    // glibc's dev_t encoding (also what the kernel reports for st_dev).
+    fn major(dev: u64) -> u32 {
+        (((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff)) as u32
+    }
+    fn minor(dev: u64) -> u32 {
+        (((dev >> 12) & 0xffff_ff00) | (dev & 0xff)) as u32
+    }
+
+    fn mount_for(path: &Path) -> io::Result<MountInfo> {
+        let dev = fs::metadata(path)?.dev();
+        let canon = fs::canonicalize(path)?;
+        let text = fs::read_to_string("/proc/self/mountinfo")?;
+        let mounts = parse_mountinfo(&text);
+        pick_mount(&mounts, major(dev), minor(dev), &canon)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no mount for path"))
+    }
+
+    pub fn filesystem_type(path: &Path) -> io::Result<FsType> {
+        Ok(FsType::from_os_name(&mount_for(path)?.fstype))
+    }
+
+    fn read_trim(p: impl AsRef<Path>) -> Option<String> {
+        fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn sys_block(name: &str) -> PathBuf {
+        Path::new("/sys/class/block").join(name)
+    }
+
+    /// Kernel name of the whole disk that holds block device `dir`
+    /// (a `/sys/...` directory, canonicalised).
+    fn whole_name(dir: &Path) -> Option<String> {
+        let dir = fs::canonicalize(dir).ok()?;
+        let whole = if dir.join("partition").exists() {
+            dir.parent()?.to_path_buf()
+        } else {
+            dir
+        };
+        Some(whole.file_name()?.to_string_lossy().into_owned())
+    }
+
+    /// Leaf whole disks under `name`, following `slaves/` through dm (LVM,
+    /// dm-crypt), md and bcache.
+    fn leaves(name: String, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+        if !seen.insert(name.clone()) {
+            return;
+        }
+        let slaves: Vec<String> = fs::read_dir(sys_block(&name).join("slaves"))
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter_map(|e| whole_name(&sys_block(&e.file_name().to_string_lossy())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if slaves.is_empty() {
+            out.push(name);
+        } else {
+            for s in slaves {
+                leaves(s, seen, out);
+            }
+        }
+    }
+
+    fn udev_value(devnum: &str, key: &str) -> Option<String> {
+        let text = fs::read_to_string(format!("/run/udev/data/b{devnum}")).ok()?;
+        let prefix = format!("E:{key}=");
+        text.lines()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    fn describe(name: &str) -> PhysicalDevice {
+        let b = sys_block(name);
+        let devnum = read_trim(b.join("dev")).unwrap_or_default();
+        let id = read_trim(b.join("device/serial"))
+            .map(|s| format!("serial:{s}"))
+            .or_else(|| udev_value(&devnum, "ID_SERIAL").map(|s| format!("serial:{s}")))
+            .or_else(|| read_trim(b.join("device/wwid")).map(|s| format!("wwid:{s}")))
+            .or_else(|| read_trim(b.join("wwid")).map(|s| format!("wwid:{s}")))
+            .unwrap_or_else(|| format!("dev:{name}"));
+        let flag = |p: &str| read_trim(b.join(p)).map(|v| v != "0");
+        PhysicalDevice::Disk {
+            id,
+            bsd_or_kernel_name: name.to_string(),
+            rotational: flag("queue/rotational"),
+            removable: flag("removable"),
+        }
+    }
+
+    pub fn physical_devices(path: &Path) -> io::Result<DeviceSet> {
+        let m = mount_for(path)?;
+        if matches!(FsType::from_os_name(&m.fstype), FsType::Smb | FsType::Nfs) {
+            let (server, share) = parse_network_source(&m.source);
+            let mut s = DeviceSet::new();
+            s.insert(PhysicalDevice::Network { server, share });
+            return Ok(s);
+        }
+        let mut sys = PathBuf::from(format!("/sys/dev/block/{}:{}", m.major, m.minor));
+        if !sys.exists() && m.source.starts_with("/dev/") {
+            // btrfs and friends report an anonymous st_dev; use the source.
+            if let Ok(md) = fs::metadata(&m.source) {
+                let r = md.rdev();
+                sys = PathBuf::from(format!("/sys/dev/block/{}:{}", major(r), minor(r)));
+            }
+        }
+        let Some(whole) = whole_name(&sys) else {
+            return Ok(DeviceSet::unknown(format!("{} {}", m.fstype, m.source)));
+        };
+        let mut names = Vec::new();
+        leaves(whole, &mut HashSet::new(), &mut names);
+        Ok(names.iter().map(|n| describe(n)).collect())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows: volume -> disk extents -> PhysicalDriveN -> storage descriptor
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetDriveTypeW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+        GetVolumePathNameW, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, DISK_EXTENT, IOCTL_STORAGE_QUERY_PROPERTY,
+        STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, VOLUME_DISK_EXTENTS,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    const DRIVE_REMOTE: u32 = 4;
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn from_wide(buf: &[u16]) -> String {
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..n])
+    }
+
+    struct Handle(HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: we own the handle.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Opens a device for IOCTLs only (no read/write access needed, so no
+    /// admin rights).
+    fn open_device(name: &str) -> io::Result<Handle> {
+        let w = wide(std::ffi::OsStr::new(name));
+        // SAFETY: valid wide string; other pointers null.
+        let h = unsafe {
+            CreateFileW(
+                w.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Handle(h))
+        }
+    }
+
+    fn ioctl(h: &Handle, code: u32, input: &[u8], out: &mut [u8]) -> io::Result<usize> {
+        let mut ret = 0u32;
+        // SAFETY: buffers are valid for the given lengths.
+        let ok = unsafe {
+            DeviceIoControl(
+                h.0,
+                code,
+                input.as_ptr() as *const c_void,
+                input.len() as u32,
+                out.as_mut_ptr() as *mut c_void,
+                out.len() as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(ret as usize)
+        }
+    }
+
+    fn as_bytes<T>(v: &T) -> &[u8] {
+        // SAFETY: plain-old-data struct viewed as bytes.
+        unsafe { std::slice::from_raw_parts(v as *const T as *const u8, std::mem::size_of::<T>()) }
+    }
+
+    /// `\\?\C:\` for a path; the volume mount point.
+    fn volume_root(path: &Path) -> io::Result<Vec<u16>> {
+        let p = wide(path.as_os_str());
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: valid input string and output buffer.
+        if unsafe { GetVolumePathNameW(p.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        buf.truncate(n + 1);
+        Ok(buf)
+    }
+
+    /// Server and share if the path is on a network drive.
+    fn network(path: &Path) -> Option<(String, String)> {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        for p in [&canon, path] {
+            if let Some(Component::Prefix(pre)) = p.components().next() {
+                match pre.kind() {
+                    Prefix::UNC(s, sh) | Prefix::VerbatimUNC(s, sh) => {
+                        return Some((
+                            s.to_string_lossy().to_ascii_lowercase(),
+                            sh.to_string_lossy().into_owned(),
+                        ));
+                    }
+                    Prefix::Disk(l) | Prefix::VerbatimDisk(l) => {
+                        let root = wide(std::ffi::OsStr::new(&format!("{}:\\", l as char)));
+                        // SAFETY: valid wide string.
+                        if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_REMOTE {
+                            let local = wide(std::ffi::OsStr::new(&format!("{}:", l as char)));
+                            let mut buf = vec![0u16; 1024];
+                            let mut len = buf.len() as u32;
+                            // SAFETY: valid buffers.
+                            let rc = unsafe {
+                                WNetGetConnectionW(local.as_ptr(), buf.as_mut_ptr(), &mut len)
+                            };
+                            let unc = if rc == 0 {
+                                from_wide(&buf)
+                            } else {
+                                format!("{}:", l as char)
+                            };
+                            return Some(parse_network_source(&unc));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    pub fn filesystem_type(path: &Path) -> io::Result<FsType> {
+        if network(path).is_some() {
+            return Ok(FsType::Smb);
+        }
+        let root = volume_root(path)?;
+        let mut name = vec![0u16; 64];
+        // SAFETY: valid root string and output buffer; other outs null.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(FsType::from_os_name(&from_wide(&name)))
+    }
+
+    fn disk_numbers(path: &Path) -> io::Result<Vec<u32>> {
+        let root = volume_root(path)?;
+        let mut guid = vec![0u16; 64];
+        // SAFETY: valid root string and output buffer.
+        if unsafe {
+            GetVolumeNameForVolumeMountPointW(root.as_ptr(), guid.as_mut_ptr(), guid.len() as u32)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // `\\?\Volume{...}\` -> `\\?\Volume{...}` (no trailing slash opens
+        // the volume device rather than its root directory).
+        let name = from_wide(&guid);
+        let h = open_device(name.trim_end_matches('\\'))?;
+        let max = 64usize;
+        let size =
+            std::mem::size_of::<VOLUME_DISK_EXTENTS>() + max * std::mem::size_of::<DISK_EXTENT>();
+        let mut buf = vec![0u64; size.div_ceil(8)];
+        // SAFETY: u64 buffer viewed as bytes; alignment ≥ the struct's.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, size) };
+        ioctl(&h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], bytes)?;
+        // SAFETY: the ioctl filled a VOLUME_DISK_EXTENTS header.
+        let hdr = unsafe { &*(buf.as_ptr() as *const VOLUME_DISK_EXTENTS) };
+        let n = (hdr.NumberOfDiskExtents as usize).min(max);
+        // SAFETY: Extents is a variable-length array of n entries in buf.
+        let ext = unsafe { std::slice::from_raw_parts(hdr.Extents.as_ptr(), n) };
+        let mut v: Vec<u32> = ext.iter().map(|e| e.DiskNumber).collect();
+        v.sort_unstable();
+        v.dedup();
+        Ok(v)
+    }
+
+    fn describe(n: u32) -> PhysicalDevice {
+        let name = format!("PhysicalDrive{n}");
+        let Ok(h) = open_device(&format!("\\\\.\\{name}")) else {
+            return PhysicalDevice::Disk {
+                id: format!("drive:{n}"),
+                bsd_or_kernel_name: name,
+                rotational: None,
+                removable: None,
+            };
+        };
+        let q = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut buf = vec![0u64; 512];
+        // SAFETY: u64 buffer viewed as bytes.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 8) };
+        let (mut serial, mut removable) = (None, None);
+        if let Ok(got) = ioctl(&h, IOCTL_STORAGE_QUERY_PROPERTY, as_bytes(&q), bytes) {
+            if got >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+                // SAFETY: the ioctl filled at least the descriptor header.
+                let d = unsafe { &*(bytes.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
+                removable = Some(d.RemovableMedia != 0);
+                let off = d.SerialNumberOffset as usize;
+                if off != 0 && off < got {
+                    let s = &bytes[off..got];
+                    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+                    let s = String::from_utf8_lossy(&s[..end]).trim().to_string();
+                    if !s.is_empty() {
+                        serial = Some(s);
+                    }
+                }
+            }
+        }
+        let q = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut sp: DEVICE_SEEK_PENALTY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        // SAFETY: plain-old-data out struct viewed as bytes.
+        let sp_bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                &mut sp as *mut _ as *mut u8,
+                std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>(),
+            )
+        };
+        let rotational = ioctl(&h, IOCTL_STORAGE_QUERY_PROPERTY, as_bytes(&q), sp_bytes)
+            .ok()
+            .map(|_| sp.IncursSeekPenalty != 0);
+        PhysicalDevice::Disk {
+            id: serial.map_or_else(|| format!("drive:{n}"), |s| format!("serial:{s}")),
+            bsd_or_kernel_name: name,
+            rotational,
+            removable,
+        }
+    }
+
+    pub fn physical_devices(path: &Path) -> io::Result<DeviceSet> {
+        if let Some((server, share)) = network(path) {
+            let mut s = DeviceSet::new();
+            s.insert(PhysicalDevice::Network { server, share });
+            return Ok(s);
+        }
+        match disk_numbers(path) {
+            Ok(v) if !v.is_empty() => Ok(v.into_iter().map(describe).collect()),
+            Ok(_) => Ok(DeviceSet::unknown("volume has no disk extents")),
+            Err(e) => {
+                // The path must exist; a failing IOCTL (RAM disk, some
+                // virtual volumes) is unknown identity, not an error.
+                std::fs::metadata(path)?;
+                Ok(DeviceSet::unknown(format!("disk extents: {e}")))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Other platforms: identity unknown.
+// ---------------------------------------------------------------------------
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+mod imp {
+    use super::*;
+
+    pub fn physical_devices(path: &Path) -> io::Result<DeviceSet> {
+        std::fs::metadata(path)?;
+        Ok(DeviceSet::unknown("unsupported platform"))
+    }
+
+    pub fn filesystem_type(path: &Path) -> io::Result<FsType> {
+        std::fs::metadata(path)?;
+        Ok(FsType::Other("unknown".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk(id: &str, name: &str) -> PhysicalDevice {
+        PhysicalDevice::Disk {
+            id: id.into(),
+            bsd_or_kernel_name: name.into(),
+            rotational: None,
+            removable: None,
+        }
+    }
+    fn net(server: &str, share: &str) -> PhysicalDevice {
+        PhysicalDevice::Network {
+            server: server.into(),
+            share: share.into(),
+        }
+    }
+    fn unk() -> PhysicalDevice {
+        PhysicalDevice::Unknown { hint: "x".into() }
+    }
+    fn set(v: Vec<PhysicalDevice>) -> DeviceSet {
+        v.into_iter().collect()
+    }
+
+    #[test]
+    fn disks_overlap_by_id_or_name() {
+        let a = set(vec![disk("serial:A", "disk0")]);
+        assert!(same_physical(&a, &set(vec![disk("serial:A", "disk9")])));
+        assert!(same_physical(&a, &set(vec![disk("uuid:B", "disk0")])));
+        assert!(!same_physical(&a, &set(vec![disk("serial:B", "disk1")])));
+    }
+
+    #[test]
+    fn multi_disk_sets_overlap_on_any_member() {
+        // Fusion / LVM / md spanning two disks vs one of them.
+        let span = set(vec![disk("serial:A", "sda"), disk("serial:B", "sdb")]);
+        assert!(same_physical(&span, &set(vec![disk("serial:B", "sdb")])));
+        assert!(!same_physical(&span, &set(vec![disk("serial:C", "sdc")])));
+    }
+
+    #[test]
+    fn network_shares_on_one_server_are_one_device() {
+        let a = set(vec![net("nas", "A")]);
+        assert!(same_physical(&a, &set(vec![net("NAS", "B")])));
+        assert!(!same_physical(&a, &set(vec![net("nas2", "A")])));
+        assert!(!same_physical(&a, &set(vec![disk("serial:A", "nas")])));
+    }
+
+    #[test]
+    fn unknown_is_conservative() {
+        let u = set(vec![unk()]);
+        let d = set(vec![disk("serial:A", "disk0")]);
+        assert!(same_physical(&u, &u));
+        assert!(same_physical(
+            &u,
+            &set(vec![PhysicalDevice::Unknown {
+                hint: "other".into()
+            }])
+        ));
+        assert!(same_physical(&set(vec![unk(), disk("serial:Z", "z")]), &u));
+        // An empty set is treated as unknown.
+        assert!(same_physical(&DeviceSet::new(), &u));
+        assert!(same_physical(&DeviceSet::new(), &DeviceSet::new()));
+        // Unknown vs a known disk: not proven the same.
+        assert!(!same_physical(&u, &d));
+        assert!(same_physical(&d, &d));
+    }
+
+    #[test]
+    fn network_sources() {
+        let p = parse_network_source;
+        assert_eq!(
+            p("//user@NAS.local/Media"),
+            ("nas.local".into(), "Media".into())
+        );
+        assert_eq!(
+            p("//DOM;user@nas:445/share/sub"),
+            ("nas".into(), "share".into())
+        );
+        assert_eq!(p("//nas/share"), ("nas".into(), "share".into()));
+        assert_eq!(p(r"\\Server\Share\x"), ("server".into(), "Share".into()));
+        assert_eq!(p("nas:/export/a"), ("nas".into(), "/export/a".into()));
+        assert_eq!(p("[fe80::1]:/export"), ("fe80::1".into(), "/export".into()));
+        assert_eq!(
+            p("https://dav.example.com/x/y"),
+            ("dav.example.com".into(), "x".into())
+        );
+    }
+
+    #[test]
+    fn fs_names() {
+        assert_eq!(FsType::from_os_name("apfs"), FsType::Apfs);
+        assert_eq!(FsType::from_os_name("msdos"), FsType::Fat);
+        assert_eq!(FsType::from_os_name("FAT32"), FsType::Fat);
+        assert_eq!(FsType::from_os_name("exFAT"), FsType::Exfat);
+        assert_eq!(FsType::from_os_name("NTFS"), FsType::Ntfs);
+        assert_eq!(FsType::from_os_name("cifs"), FsType::Smb);
+        assert_eq!(FsType::from_os_name("nfs4"), FsType::Nfs);
+        assert_eq!(FsType::from_os_name("btrfs"), FsType::Other("btrfs".into()));
+    }
+
+    #[test]
+    fn mountinfo_parse_and_pick() {
+        let text = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+30 22 8:17 / /mnt/card\\040A rw - exfat /dev/sdb1 rw
+31 22 8:2 /data /srv/bind rw shared:5 master:1 - ext4 /dev/sda2 rw
+40 22 0:50 / /mnt/nas rw - cifs //nas/media rw
+";
+        let m = parse_mountinfo(text);
+        assert_eq!(m.len(), 4);
+        assert_eq!(m[1].mount_point, "/mnt/card A");
+        assert_eq!(m[2].source, "/dev/sda2");
+        assert_eq!(
+            pick_mount(&m, 8, 17, Path::new("/mnt/card A/x"))
+                .unwrap()
+                .mount_point,
+            "/mnt/card A"
+        );
+        assert_eq!(
+            pick_mount(&m, 8, 2, Path::new("/srv/bind/f"))
+                .unwrap()
+                .mount_point,
+            "/srv/bind"
+        );
+        assert_eq!(
+            pick_mount(&m, 8, 2, Path::new("/home/x"))
+                .unwrap()
+                .mount_point,
+            "/"
+        );
+        assert_eq!(
+            pick_mount(&m, 0, 50, Path::new("/mnt/nas/a"))
+                .unwrap()
+                .fstype,
+            "cifs"
+        );
+    }
+}
