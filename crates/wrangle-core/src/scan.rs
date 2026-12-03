@@ -108,8 +108,12 @@ mod tests {
 
         let ig: Vec<String> = DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect();
         let s = scan(r, &ig).unwrap();
-        let files: Vec<_> = s.files.iter().map(|f| f.rel.to_str().unwrap()).collect();
-        assert_eq!(files, ["CLIPS/.sidecar.xml", "CLIPS/A001.RDM/A001_001.R3D"]);
+        let files: Vec<_> = s.files.iter().map(|f| f.rel.clone()).collect();
+        let expected: Vec<PathBuf> = vec![
+            ["CLIPS", ".sidecar.xml"].iter().collect(),
+            ["CLIPS", "A001.RDM", "A001_001.R3D"].iter().collect(),
+        ];
+        assert_eq!(files, expected);
         assert_eq!(s.ignored.len(), 3);
         assert!(s.dirs.contains(&PathBuf::from("EMPTY")));
     }
