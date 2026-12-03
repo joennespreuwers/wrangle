@@ -1,0 +1,19 @@
+[package]
+name = "wrangle-core"
+description = "Wrangle offload engine: scan, preflight, copy, verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+homepage.workspace = true
+
+[dependencies]
+wrangle-io.workspace = true
+wrangle-hash.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

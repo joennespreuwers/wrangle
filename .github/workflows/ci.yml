@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  # Plan §8.3: the readback must see corruption made behind the page cache.
+  cache-bypass-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p wrangle-io --test cache_bypass -- --test-threads=1 --nocapture
+        env:
+          WRANGLE_CACHE_TEST: "1"
+
+  cache-bypass-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p wrangle-io --test cache_bypass --no-run
+      # Loop devices need root; run only the test binary under sudo.
+      - run: |
+          BIN=$(cargo test -p wrangle-io --test cache_bypass --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "cache_bypass") | .executable')
+          sudo WRANGLE_CACHE_TEST=1 "$BIN" --test-threads=1 --nocapture

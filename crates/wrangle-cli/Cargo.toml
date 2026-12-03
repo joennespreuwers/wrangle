@@ -1,0 +1,22 @@
+[package]
+name = "wrangle"
+description = "Open-source, verified multi-destination media offload for DITs (camera cards to drives, ASC MHL)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "wrangle"
+path = "src/main.rs"
+
+[dependencies]
+wrangle-core.workspace = true
+wrangle-hash.workspace = true
+wrangle-io.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
