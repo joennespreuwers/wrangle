@@ -1,0 +1,23 @@
+[package]
+name = "wrangle-mhl"
+description = "ASC MHL v1.0 chain-of-custody histories for Wrangle: read, write, verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+homepage.workspace = true
+keywords = ["ascmhl", "mhl", "checksum", "dit", "media"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+gethostname = "0.5"
+ignore = "0.4"
+quick-xml = "0.37"
+sha2 = "0.10"
+thiserror.workspace = true
+
+[dev-dependencies]
+md-5 = "0.10"
+tempfile.workspace = true
+xxhash-rust.workspace = true

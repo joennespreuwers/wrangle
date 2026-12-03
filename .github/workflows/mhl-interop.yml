@@ -1,0 +1,56 @@
+name: MHL interop
+
+# Plan §8.5: Wrangle-written ASC MHL histories must pass the Python reference
+# tool (`ascmhl`), and Wrangle must verify histories `ascmhl` wrote. Legacy
+# MHL 1.1 exports are checked against the mediahashlist.org schema.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Bump deliberately; a new reference release should be a reviewed change.
+  ASCMHL_VERSION: "1.2"
+
+jobs:
+  interop:
+    name: ascmhl interop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ascmhl
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "ascmhl==${ASCMHL_VERSION}"
+          ascmhl --version
+      - name: Fetch ASC MHL XSD schemas
+        run: |
+          mkdir -p "$RUNNER_TEMP/xsd"
+          for f in ASCMHL.xsd ASCMHLDirectory.xsd ASCMHLDirectory__combined.xsd; do
+            curl -sSfL -o "$RUNNER_TEMP/xsd/$f" "https://raw.githubusercontent.com/ascmitc/mhl/master/xsd/$f"
+          done
+          curl -sSfL -o "$RUNNER_TEMP/xsd/MediaHashList_v1_1.xsd" "https://mediahashlist.org/download/MediaHashList_v1_1.xsd"
+      - name: Unit and integration tests
+        run: cargo test -p wrangle-mhl
+      - name: Scale (100,000 files written, sealed and verified)
+        run: cargo test -p wrangle-mhl --release --test lookup_legacy -- --ignored --nocapture scale_100k_files
+      - name: Build interop driver
+        run: cargo build -p wrangle-mhl --example mhl_interop
+      - name: Interop checks against ascmhl
+        run: bash crates/wrangle-mhl/scripts/interop.sh target/debug/examples/mhl_interop "$RUNNER_TEMP/xsd"
