@@ -13,7 +13,9 @@ fn reports_go_to_every_destination_and_the_library() {
     let src = base.join("B002");
     fs::create_dir_all(src.join("CLIPS")).unwrap();
     fs::write(src.join("CLIPS/B002C001.MOV"), vec![1u8; 70_000]).unwrap();
-    fs::write(src.join("CLIPS/odd, \"name\".wav"), vec![2u8; 10]).unwrap();
+    // A comma forces CSV quoting (`"` itself is not allowed on Windows;
+    // its escaping is covered by the unit tests).
+    fs::write(src.join("CLIPS/odd, name.wav"), vec![2u8; 10]).unwrap();
     let d1 = base.join("D1");
     let d2 = base.join("D2");
     fs::create_dir(&d1).unwrap();
@@ -64,7 +66,7 @@ fn reports_go_to_every_destination_and_the_library() {
     )
     .unwrap();
     assert!(csv.starts_with("path,size_bytes,xxh64,md5,source_reread"));
-    assert!(csv.contains("\"CLIPS/odd, \"\"name\"\".wav\""), "{csv}");
+    assert!(csv.contains("odd, name.wav\","), "{csv}");
 
     let json: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(
