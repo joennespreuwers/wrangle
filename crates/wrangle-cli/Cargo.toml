@@ -1,6 +1,6 @@
 [package]
 name = "wrangle"
-description = "Open-source, verified multi-destination media offload for DITs (camera cards to drives, ASC MHL)"
+description = "Verified camera-card offload for DITs: copy to several drives at once, uncached verify, ASC MHL, crash-safe resume, SAFE TO FORMAT"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

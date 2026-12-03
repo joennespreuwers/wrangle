@@ -1,6 +1,6 @@
 [package]
 name = "wrangle-core"
-description = "Wrangle offload engine: scan, preflight, copy, verify"
+description = "Offload engine of Wrangle, the verified camera-card offload tool: copy to many drives, uncached verify, crash-safe journal and resume, ASC MHL, SAFE TO FORMAT"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

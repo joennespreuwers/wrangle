@@ -1,14 +1,81 @@
 # Wrangle
 
-A free, open-source tool for offloading camera cards: one source copied to
-several drives, with every copy verified against what is really on the media.
-It runs on macOS, Linux and Windows.
+A free, open-source offload tool for DITs and camera assistants. Wrangle
+copies a camera card to several drives at once, verifies every copy against
+what is really on the media, writes ASC MHL, and tells you when the card is
+**safe to format**. It runs on macOS, Linux and Windows.
 
-> **Status: Phase 1, 0.1.0 (CLI MVP). Do not use it as your only offload tool
-> on a paid shoot yet: run it alongside your current tool.** See [`plan.md`](plan.md) for the
-> roadmap.
+> [!WARNING]
+> **Early release.** Wrangle is new. Don't use it as your only offload tool
+> on a paid shoot yet: run it alongside your current one. See the
+> [roadmap](plan.md).
 
-## What it does today
+## Features
+
+**Copy**
+
+- Reads the card **once** and writes every destination in parallel, hashing
+  the stream with one or more algorithms (`--hash xxh64,md5`; also xxh3,
+  xxh128, sha1, sha256, c4).
+- Writes to a temp name, flushes to stable storage (`F_FULLFSYNC` on macOS),
+  and only then renames into place with a rename that never overwrites. A
+  half-written file never looks complete.
+- Copies everything on the card, including hidden camera sidecars and empty
+  folders, and skips only OS junk (`.DS_Store`, `._*`, `.Spotlight-V100`, …).
+  The card's own folder structure is never changed.
+
+**Verify**
+
+- Reads every destination back **uncached** (from the drive, not RAM), plus a
+  second independent read of the card (`--mode source+dest`, the default).
+- A bad copy is re-copied once, then reported as a suspect drive, cable or
+  port.
+- `wrangle verify` re-checks a drive against its MHL at any time later.
+
+**ASC MHL**
+
+- Writes an ASC MHL generation on every verified destination (and, with
+  `--legacy-mhl`, an MHL 1.1 file).
+- A card that already carries MHL history is checked against **every** hash
+  recorded in it; a mismatch fails the file.
+- Interop is tested against the `ascmhl` reference tool in CI.
+
+**SAFE TO FORMAT**
+
+- Shown only when N copies (`--copies`, default 2) are verified, with MHL, on
+  separate **physical** drives (two folders on one disk, or a copy on the
+  card's own device, don't count), with no failures and an unchanged card.
+- Otherwise **NOT SAFE**, with every reason.
+
+**Crash-safe**
+
+- Every step is recorded in a journal (SQLite) before the next one.
+- Ctrl-C pauses, and so does a pulled card. An unplugged or full destination
+  drops out while the others finish.
+- `wrangle resume` continues without re-copying verified files, and refuses a
+  card whose contents changed.
+
+**Checks before copying**
+
+- Refuses before writing anything if a destination:
+  - is missing, nested in the source, or given twice;
+  - already holds the folder, isn't writable, or is too full;
+  - can't store a file name (Windows/exFAT rules, case or Unicode
+    collisions);
+  - can't hold a file (over 4 GB on FAT32).
+- Warns when a card was already offloaded.
+
+**Naming, reports and catalogue**
+
+- Folder naming with tokens
+  (`{production}/{date:%Y%m%d}_Day{shootday:02}/{camera}`) and TOML presets.
+  `--dry-run` shows the final paths first.
+- TXT, CSV and JSON reports, problems first, in `_reports/` next to the card
+  on every destination and in a local library.
+- Every job goes into a searchable catalogue (`wrangle find`).
+- `--json` on every command for scripting.
+
+## Usage
 
 ```bash
 wrangle offload /Volumes/A001 --dest /Volumes/SHUTTLE_1 --dest /Volumes/RAID_01
@@ -19,42 +86,6 @@ wrangle find A003C012            # which drives hold this clip?
 wrangle status                   # recent jobs
 wrangle bench --dest /Volumes/SHUTTLE_1      # reproducible speed test
 ```
-
-- Reads the card **once** and writes every destination in parallel, hashing
-  the stream with one or more algorithms (`--hash xxh64,md5`; also xxh3,
-  xxh128, sha1, sha256, c4).
-- Writes to a temp name, flushes to stable storage (`F_FULLFSYNC` on macOS),
-  and only then renames into place with a rename that never overwrites. A
-  half-written file never looks complete.
-- Verifies by reading every destination back **uncached** (from the drive,
-  not RAM), plus a second independent read of the card (`--mode source+dest`,
-  the default). A bad copy is re-copied once, then reported as a suspect
-  drive, cable or port.
-- **Crash-safe**: every step is recorded in a journal (SQLite) before the
-  next one. Ctrl-C pauses; a yanked card pauses; an unplugged or full
-  destination drops out while the others finish. `wrangle resume` continues
-  without re-copying verified files and refuses a card whose contents changed.
-- Writes an **ASC MHL** generation on every verified destination (and, with
-  `--legacy-mhl`, an MHL 1.1 file). A card that already carries MHL history is
-  checked against **every** hash recorded in it; a mismatch fails the file.
-  Interop is tested against the `ascmhl` reference tool in CI.
-- **SAFE TO FORMAT** only when N copies (`--copies`, default 2) are verified,
-  with MHL, on separate **physical** drives (two folders on one disk, or a
-  copy on the card's own device, don't count), with no failures and an
-  unchanged card. Otherwise **NOT SAFE** with every reason.
-- Refuses before writing anything if a destination is missing, nested in the
-  source, given twice, already holds the folder, isn't writable, is too full,
-  can't store a file name (Windows/exFAT rules, case or Unicode collisions)
-  or a file is too big for FAT32. Warns when a card was already offloaded.
-- Folder naming with tokens (`{production}/{date:%Y%m%d}_Day{shootday:02}/{camera}`)
-  and TOML presets; `--dry-run` shows the final paths first. The card's own
-  folder structure is never changed.
-- TXT, CSV and JSON reports in `_reports/` next to the card on every
-  destination and in a local library, problems first.
-- Every job goes into a searchable catalogue (`wrangle find`).
-- Skips OS junk (`.DS_Store`, `._*`, `.Spotlight-V100`, …) and copies
-  everything else, including hidden camera sidecars and empty folders.
-- `--json` on every command for scripting.
 
 Exit codes: `0` all verified, `1` usage or internal error, `2` partial (a
 destination dropped out; resume), `3` failed, `4` preflight refused (nothing

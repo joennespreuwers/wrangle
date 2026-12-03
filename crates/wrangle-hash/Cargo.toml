@@ -1,6 +1,6 @@
 [package]
 name = "wrangle-hash"
-description = "Streaming hashers for Wrangle"
+description = "Streaming hashers for Wrangle, the verified camera-card offload tool: xxHash, MD5, SHA-1, SHA-256 and C4, several from one stream"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

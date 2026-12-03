@@ -1,6 +1,6 @@
 [package]
 name = "wrangle-mhl"
-description = "ASC MHL v1.0 chain-of-custody histories for Wrangle: read, write, verify"
+description = "ASC MHL v1.0 for Wrangle, the verified camera-card offload tool: read, write and verify chain-of-custody histories"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

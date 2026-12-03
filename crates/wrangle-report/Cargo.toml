@@ -1,6 +1,6 @@
 [package]
 name = "wrangle-report"
-description = "TXT, CSV and JSON offload reports for Wrangle"
+description = "Offload reports for Wrangle, the verified camera-card offload tool: TXT, CSV and JSON, problems first"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
