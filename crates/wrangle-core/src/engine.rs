@@ -1,0 +1,520 @@
+//! Job orchestration: start, resume, and the copy → verify rounds.
+
+use crate::journal::{
+    self, DestRow, DestState, FdState, FileDest, FileRow, JobData, JobPhase, JobRow, Journal,
+};
+use crate::preflight::{self, PreflightError, Warning};
+use crate::scan::{self, Scan};
+use crate::{
+    copy, verify, DestFile, DestStatus, DestinationResult, DestinationState, Event, FileResult,
+    JobError, JobReport, JobSpec, Outcome, RunOptions, Stage, Timings, VerifyMode,
+};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+use wrangle_io::CacheBypass;
+
+/// At most this many copy → verify rounds. A readback mismatch triggers one
+/// re-copy of that file (plan §3.3), which needs a second round.
+const MAX_ROUNDS: usize = 3;
+
+pub(crate) enum StopReason {
+    Paused(String),
+    Cancelled,
+}
+
+pub(crate) struct Ctx<'a> {
+    pub data: JobData,
+    journal: &'a mut Journal,
+    pub opts: &'a RunOptions,
+    on_event: &'a mut dyn FnMut(&Event),
+    pub stop: Option<StopReason>,
+    pub bypass: Vec<CacheBypass>,
+    pub copy_time: Duration,
+    pub verify_time: Duration,
+}
+
+impl<'a> Ctx<'a> {
+    pub fn id(&self) -> String {
+        self.data.job.id.clone()
+    }
+
+    pub fn emit(&mut self, e: Event) {
+        (self.on_event)(&e);
+    }
+
+    pub fn note_bypass(&mut self, b: CacheBypass) {
+        if !self.bypass.contains(&b) {
+            self.bypass.push(b);
+        }
+    }
+
+    pub fn save_file(&mut self, idx: usize, dests: &[usize]) -> Result<(), JobError> {
+        let id = self.id();
+        self.journal
+            .save_file(&id, idx, &self.data.files[idx], dests)?;
+        Ok(())
+    }
+
+    pub fn save_dest(&mut self, d: usize) -> Result<(), JobError> {
+        let id = self.id();
+        self.journal.set_dest(&id, d, &self.data.dests[d])?;
+        Ok(())
+    }
+
+    pub fn log(&mut self, kind: &str, detail: &str) -> Result<(), JobError> {
+        let id = self.id();
+        self.journal.log(&id, kind, detail)?;
+        Ok(())
+    }
+
+    /// Takes a destination out of the job (unplugged, full). Its pending work
+    /// stays pending; the other destinations continue.
+    pub fn dest_unavailable(
+        &mut self,
+        d: usize,
+        state: DestState,
+        reason: String,
+    ) -> Result<(), JobError> {
+        if self.data.dests[d].state != DestState::Active {
+            return Ok(());
+        }
+        self.data.dests[d].state = state;
+        self.data.dests[d].reason = Some(reason.clone());
+        self.save_dest(d)?;
+        self.log("destination_unavailable", &format!("{d}: {reason}"))?;
+        self.emit(Event::DestinationUnavailable {
+            destination: d,
+            reason,
+        });
+        Ok(())
+    }
+
+    /// Sets `stop` if a pause or cancel was requested. Returns true if stopping.
+    pub fn check_control(&mut self) -> bool {
+        if self.stop.is_none() && self.opts.control.stop_requested() {
+            self.stop = Some(if self.opts.control.cancelled() {
+                StopReason::Cancelled
+            } else {
+                StopReason::Paused("paused on request".into())
+            });
+        }
+        self.stop.is_some()
+    }
+
+    pub fn pause(&mut self, reason: String) {
+        if self.stop.is_none() {
+            self.stop = Some(StopReason::Paused(reason));
+        }
+    }
+
+    pub fn source_present(&self) -> bool {
+        std::fs::read_dir(&self.data.job.source).is_ok()
+    }
+
+    pub fn dest_active(&self, d: usize) -> bool {
+        self.data.dests[d].state == DestState::Active
+    }
+
+    pub fn has_copy_work(&self) -> bool {
+        self.data.files.iter().any(|f| {
+            f.source_error.is_none()
+                && f.dests
+                    .iter()
+                    .enumerate()
+                    .any(|(d, fd)| fd.state == FdState::Pending && self.dest_active(d))
+        })
+    }
+}
+
+/// Starts a new job: scan, preflight, journal it, then copy and verify.
+pub fn start(
+    spec: &JobSpec,
+    journal: &mut Journal,
+    opts: &RunOptions,
+    on_event: &mut dyn FnMut(&Event),
+) -> Result<JobReport, JobError> {
+    on_event(&Event::Stage { stage: Stage::Scan });
+    let scan = scan::scan(&spec.source, &spec.ignore).map_err(PreflightError::Scan)?;
+    let total: u64 = scan.files.iter().map(|f| f.size).sum();
+    on_event(&Event::Scanned {
+        files: scan.files.len(),
+        bytes: total,
+        ignored: scan.ignored.len(),
+    });
+
+    on_event(&Event::Stage {
+        stage: Stage::Preflight,
+    });
+    let plan = preflight::preflight(spec, &scan, total)?;
+    for w in &plan.warnings {
+        on_event(&Event::Warning { warning: w.clone() });
+    }
+
+    let n_dest = plan.roots.len();
+    let data = JobData {
+        job: JobRow {
+            id: journal::new_job_id(),
+            created: SystemTime::now(),
+            source: std::fs::canonicalize(&spec.source).unwrap_or_else(|_| spec.source.clone()),
+            mode: spec.mode,
+            algo: spec.algo,
+            chunk_size: spec.chunk_size,
+            buffers: spec.buffers,
+            ignore: spec.ignore.clone(),
+            fingerprint: scan::fingerprint(&scan.files),
+            phase: JobPhase::Running,
+            reason: None,
+        },
+        dests: plan
+            .roots
+            .iter()
+            .map(|root| DestRow {
+                parent: root.parent().map(Path::to_path_buf).unwrap_or_default(),
+                root: root.clone(),
+                state: DestState::Active,
+                reason: None,
+                sync_method: None,
+            })
+            .collect(),
+        files: scan
+            .files
+            .iter()
+            .map(|f| FileRow {
+                rel: f.rel.clone(),
+                size: f.size,
+                mtime: f.mtime,
+                source_hash: None,
+                source_verify_hash: None,
+                source_error: None,
+                dests: vec![
+                    FileDest {
+                        state: FdState::Pending,
+                        hash: None,
+                        error: None,
+                        attempts: 0,
+                    };
+                    n_dest
+                ],
+            })
+            .collect(),
+    };
+    journal.create_job(&data)?;
+    on_event(&Event::Job {
+        job_id: data.job.id.clone(),
+        resumed: false,
+    });
+
+    let mut ctx = Ctx {
+        data,
+        journal,
+        opts,
+        on_event,
+        stop: None,
+        bypass: Vec::new(),
+        copy_time: Duration::ZERO,
+        verify_time: Duration::ZERO,
+    };
+
+    // Fresh destination roots (preflight checked they don't exist) and the
+    // full folder tree, including empty folders.
+    for d in 0..n_dest {
+        let root = ctx.data.dests[d].root.clone();
+        let res = std::fs::create_dir(&root).and_then(|_| {
+            scan.dirs
+                .iter()
+                .try_for_each(|x| std::fs::create_dir_all(root.join(x)))
+        });
+        if let Err(e) = res {
+            ctx.dest_unavailable(d, DestState::Lost, format!("cannot create folders: {e}"))?;
+        }
+    }
+
+    drive(&mut ctx, &scan)?;
+    Ok(report(&ctx, &scan, plan.warnings))
+}
+
+/// Resumes a paused, interrupted or partial job from its journal.
+pub fn resume(
+    job_id: &str,
+    journal: &mut Journal,
+    opts: &RunOptions,
+    on_event: &mut dyn FnMut(&Event),
+) -> Result<JobReport, JobError> {
+    let data = journal
+        .load(job_id)?
+        .ok_or_else(|| JobError::NotFound(job_id.to_string()))?;
+    if data.job.phase == JobPhase::Cancelled {
+        return Err(JobError::CannotResume("the job was cancelled".into()));
+    }
+
+    on_event(&Event::Stage { stage: Stage::Scan });
+    let scan = scan::scan(&data.job.source, &data.job.ignore).map_err(|e| {
+        JobError::CannotResume(format!(
+            "source {} is not available ({e}); re-insert the card",
+            data.job.source.display()
+        ))
+    })?;
+    if scan::fingerprint(&scan.files) != data.job.fingerprint {
+        return Err(JobError::CannotResume(format!(
+            "{} is not the same card: its contents changed since the job started",
+            data.job.source.display()
+        )));
+    }
+    let total: u64 = scan.files.iter().map(|f| f.size).sum();
+    on_event(&Event::Scanned {
+        files: scan.files.len(),
+        bytes: total,
+        ignored: scan.ignored.len(),
+    });
+    on_event(&Event::Job {
+        job_id: data.job.id.clone(),
+        resumed: true,
+    });
+
+    let mut ctx = Ctx {
+        data,
+        journal,
+        opts,
+        on_event,
+        stop: None,
+        bypass: Vec::new(),
+        copy_time: Duration::ZERO,
+        verify_time: Duration::ZERO,
+    };
+    ctx.log("resume", "")?;
+
+    for d in 0..ctx.data.dests.len() {
+        let root = ctx.data.dests[d].root.clone();
+        if !root.is_dir() {
+            let reason = format!("{} is not connected", root.display());
+            if ctx.data.dests[d].state == DestState::Active {
+                ctx.dest_unavailable(d, DestState::Lost, reason)?;
+            } else {
+                ctx.emit(Event::DestinationUnavailable {
+                    destination: d,
+                    reason,
+                });
+            }
+            continue;
+        }
+        if ctx.data.dests[d].state != DestState::Active {
+            ctx.data.dests[d].state = DestState::Active;
+            ctx.data.dests[d].reason = None;
+            ctx.save_dest(d)?;
+        }
+        for x in &scan.dirs {
+            let _ = std::fs::create_dir_all(root.join(x));
+        }
+        remove_temp_files(&root);
+        reconcile_dest(&mut ctx, d)?;
+    }
+
+    drive(&mut ctx, &scan)?;
+    Ok(report(&ctx, &scan, Vec::new()))
+}
+
+/// Brings one destination's journal state in line with what is on disk after
+/// a crash. The job root was created fresh by this job, so every file under
+/// it is ours.
+// TODO(step 6): merge mode must not delete pre-existing files.
+fn reconcile_dest(ctx: &mut Ctx, d: usize) -> Result<(), JobError> {
+    let root = ctx.data.dests[d].root.clone();
+    for i in 0..ctx.data.files.len() {
+        let final_path = root.join(&ctx.data.files[i].rel);
+        let exists = final_path.symlink_metadata().is_ok();
+        let fd = &mut ctx.data.files[i].dests[d];
+        let changed = match fd.state {
+            // Interrupted mid-write; may have been renamed just before the
+            // crash without the journal knowing. Start over.
+            FdState::Writing | FdState::Pending if exists => {
+                let _ = std::fs::remove_file(&final_path);
+                fd.state = FdState::Pending;
+                true
+            }
+            FdState::Writing => {
+                fd.state = FdState::Pending;
+                true
+            }
+            // Journal says written, but the file is gone (rename not durable,
+            // or removed by someone): copy again.
+            FdState::Written | FdState::Verified if !exists => {
+                fd.state = FdState::Pending;
+                fd.hash = None;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            ctx.save_file(i, &[d])?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes leftover `.<name>.wrangle-part` temp files under `dir`.
+fn remove_temp_files(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            remove_temp_files(&p);
+        } else if ft.is_file() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') && name.ends_with(".wrangle-part") {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+fn drive(ctx: &mut Ctx, scan: &Scan) -> Result<(), JobError> {
+    let id = ctx.id();
+    ctx.journal.set_phase(&id, JobPhase::Running, None)?;
+
+    for _round in 0..MAX_ROUNDS {
+        ctx.emit(Event::Stage { stage: Stage::Copy });
+        copy::copy_pass(ctx, &scan.dirs)?;
+        if ctx.stop.is_some() {
+            break;
+        }
+        if ctx.data.job.mode != VerifyMode::Inline {
+            ctx.emit(Event::Stage {
+                stage: Stage::Verify,
+            });
+            verify::verify_pass(ctx)?;
+            if ctx.stop.is_some() {
+                break;
+            }
+        }
+        if !ctx.has_copy_work() {
+            break;
+        }
+    }
+    verify::flag_all_destination_mismatches(ctx)?;
+
+    let (phase, reason) = match &ctx.stop {
+        Some(StopReason::Paused(r)) => (JobPhase::Paused, Some(r.clone())),
+        Some(StopReason::Cancelled) => (
+            JobPhase::Cancelled,
+            Some("cancelled on request".to_string()),
+        ),
+        None => (JobPhase::Completed, None),
+    };
+    if let Some(r) = &reason {
+        ctx.emit(Event::Paused { reason: r.clone() });
+    }
+    ctx.data.job.phase = phase;
+    ctx.data.job.reason = reason.clone();
+    ctx.journal.set_phase(&id, phase, reason.as_deref())?;
+    ctx.emit(Event::Stage { stage: Stage::Done });
+    Ok(())
+}
+
+fn report(ctx: &Ctx, scan: &Scan, warnings: Vec<Warning>) -> JobReport {
+    let data = &ctx.data;
+    let mode = data.job.mode;
+    let files: Vec<FileResult> = data
+        .files
+        .iter()
+        .map(|f| FileResult {
+            path: f.rel.to_string_lossy().into_owned(),
+            size: f.size,
+            source_hash: f.source_hash.clone(),
+            source_verify_hash: f.source_verify_hash.clone(),
+            source_error: f.source_error.clone(),
+            destinations: f
+                .dests
+                .iter()
+                .map(|fd| DestFile {
+                    status: match fd.state {
+                        FdState::Pending | FdState::Writing => DestStatus::Pending,
+                        FdState::Written => DestStatus::Copied,
+                        FdState::Verified => DestStatus::Verified,
+                        FdState::Failed => DestStatus::Failed(fd.error.clone().unwrap_or_default()),
+                    },
+                    hash: fd.hash.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+
+    let destinations = data
+        .dests
+        .iter()
+        .enumerate()
+        .map(|(d, row)| DestinationResult {
+            root: row.root.clone(),
+            state: match row.state {
+                DestState::Active => DestinationState::Active,
+                DestState::Lost => DestinationState::Lost,
+                DestState::Full => DestinationState::Full,
+            },
+            reason: row.reason.clone(),
+            sync_method: row.sync_method,
+            bytes_written: data
+                .files
+                .iter()
+                .filter(|f| matches!(f.dests[d].state, FdState::Written | FdState::Verified))
+                .map(|f| f.size)
+                .sum(),
+            verified_files: data
+                .files
+                .iter()
+                .filter(|f| f.dests[d].state == FdState::Verified)
+                .count(),
+            failed_files: data
+                .files
+                .iter()
+                .filter(|f| f.dests[d].state == FdState::Failed)
+                .count(),
+        })
+        .collect();
+
+    let any_failed = data
+        .files
+        .iter()
+        .any(|f| f.source_error.is_some() || f.dests.iter().any(|fd| fd.state == FdState::Failed));
+    let good = if mode == VerifyMode::Inline {
+        FdState::Written
+    } else {
+        FdState::Verified
+    };
+    let all_good = data.files.iter().all(|f| {
+        f.dests.iter().all(|fd| fd.state == good)
+            && (mode != VerifyMode::SourceDest || f.source_verify_hash.is_some())
+    });
+    let outcome = match (&ctx.stop, any_failed, all_good) {
+        (Some(StopReason::Cancelled), _, _) => Outcome::Cancelled,
+        (_, true, _) => Outcome::Failed,
+        (Some(StopReason::Paused(_)), _, _) => Outcome::Paused,
+        (None, false, true) if mode == VerifyMode::Inline => Outcome::CopiedUnverified,
+        (None, false, true) => Outcome::Verified,
+        (None, false, false) => Outcome::Partial,
+    };
+
+    let lossy = |p: &PathBuf| p.to_string_lossy().into_owned();
+    JobReport {
+        job_id: data.job.id.clone(),
+        wrangle_version: env!("CARGO_PKG_VERSION"),
+        source: data.job.source.clone(),
+        mode,
+        algo: data.job.algo,
+        outcome,
+        reason: data.job.reason.clone(),
+        total_bytes: data.files.iter().map(|f| f.size).sum(),
+        files,
+        destinations,
+        ignored: scan.ignored.iter().map(lossy).collect(),
+        symlinks: scan.symlinks.iter().map(lossy).collect(),
+        warnings,
+        cache_bypass: ctx.bypass.clone(),
+        timings: Timings {
+            copy: ctx.copy_time,
+            verify: ctx.verify_time,
+        },
+    }
+}

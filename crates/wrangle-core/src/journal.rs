@@ -1,0 +1,728 @@
+//! The crash-safe job journal (plan §3.6).
+//!
+//! SQLite in WAL mode with `synchronous=FULL`. Every state change is
+//! committed before the engine takes the next step, so after a crash, power
+//! cut or yanked cable the journal never claims more than really happened:
+//!
+//! ```text
+//! per file, per destination:  pending → writing → written → verified
+//!                                                         ↘ failed
+//! ```
+//!
+//! `written` means: fully written, flushed and renamed to its final name.
+
+use crate::VerifyMode;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use wrangle_hash::{Digest, HashAlgo};
+use wrangle_io::SyncMethod;
+
+pub type Result<T> = std::result::Result<T, rusqlite::Error>;
+
+const SCHEMA_VERSION: i32 = 1;
+
+const SCHEMA: &str = r#"
+CREATE TABLE jobs (
+    id            TEXT PRIMARY KEY,
+    created_unix  INTEGER NOT NULL,
+    source        BLOB NOT NULL,
+    source_display TEXT NOT NULL,
+    mode          TEXT NOT NULL,
+    algo          TEXT NOT NULL,
+    chunk_size    INTEGER NOT NULL,
+    buffers       INTEGER NOT NULL,
+    ignore_json   TEXT NOT NULL,
+    fingerprint   TEXT NOT NULL,
+    phase         TEXT NOT NULL,
+    reason        TEXT
+);
+CREATE TABLE destinations (
+    job_id      TEXT NOT NULL REFERENCES jobs(id),
+    idx         INTEGER NOT NULL,
+    parent      BLOB NOT NULL,
+    root        BLOB NOT NULL,
+    root_display TEXT NOT NULL,
+    state       TEXT NOT NULL,
+    reason      TEXT,
+    sync_method TEXT,
+    PRIMARY KEY (job_id, idx)
+);
+CREATE TABLE files (
+    job_id        TEXT NOT NULL REFERENCES jobs(id),
+    idx           INTEGER NOT NULL,
+    rel           BLOB NOT NULL,
+    rel_display   TEXT NOT NULL,
+    size          INTEGER NOT NULL,
+    mtime_secs    INTEGER NOT NULL,
+    mtime_nanos   INTEGER NOT NULL,
+    source_hash   TEXT,
+    source_verify_hash TEXT,
+    source_error  TEXT,
+    PRIMARY KEY (job_id, idx)
+);
+CREATE TABLE file_dest (
+    job_id    TEXT NOT NULL,
+    file_idx  INTEGER NOT NULL,
+    dest_idx  INTEGER NOT NULL,
+    state     TEXT NOT NULL,
+    hash      TEXT,
+    error     TEXT,
+    attempts  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (job_id, file_idx, dest_idx)
+);
+CREATE TABLE events (
+    job_id  TEXT NOT NULL,
+    ts_unix REAL NOT NULL,
+    kind    TEXT NOT NULL,
+    detail  TEXT NOT NULL
+);
+CREATE INDEX events_job ON events(job_id);
+CREATE INDEX files_rel ON files(rel_display);
+"#;
+
+// ---------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobPhase {
+    Running,
+    /// Stopped on request or because the source vanished; resumable.
+    Paused,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestState {
+    Active,
+    /// Unplugged or unreachable. Resumable.
+    Lost,
+    /// Ran out of space. Resumable once space is freed.
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FdState {
+    Pending,
+    Writing,
+    Written,
+    Verified,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobRow {
+    pub id: String,
+    pub created: SystemTime,
+    pub source: PathBuf,
+    pub mode: VerifyMode,
+    pub algo: HashAlgo,
+    pub chunk_size: usize,
+    pub buffers: usize,
+    pub ignore: Vec<String>,
+    pub fingerprint: String,
+    pub phase: JobPhase,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DestRow {
+    pub parent: PathBuf,
+    pub root: PathBuf,
+    pub state: DestState,
+    pub reason: Option<String>,
+    pub sync_method: Option<SyncMethod>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileDest {
+    pub state: FdState,
+    pub hash: Option<Digest>,
+    pub error: Option<String>,
+    /// Completed write attempts (a mismatch on readback triggers one re-copy).
+    pub attempts: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileRow {
+    pub rel: PathBuf,
+    pub size: u64,
+    pub mtime: SystemTime,
+    pub source_hash: Option<Digest>,
+    pub source_verify_hash: Option<Digest>,
+    pub source_error: Option<String>,
+    pub dests: Vec<FileDest>,
+}
+
+/// One line of `wrangle status`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct JobSummary {
+    pub id: String,
+    pub source: String,
+    pub phase: String,
+    pub reason: Option<String>,
+}
+
+/// The whole persisted state of a job, loaded into memory.
+#[derive(Debug, Clone)]
+pub struct JobData {
+    pub job: JobRow,
+    pub dests: Vec<DestRow>,
+    pub files: Vec<FileRow>,
+}
+
+// ---------------------------------------------------------------------------
+// Encoding helpers
+// ---------------------------------------------------------------------------
+
+macro_rules! str_enum {
+    ($t:ty { $($v:ident => $s:literal),* $(,)? }) => {
+        impl $t {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$v => $s),* }
+            }
+        }
+        impl FromStr for $t {
+            type Err = String;
+            fn from_str(s: &str) -> std::result::Result<Self, String> {
+                match s { $($s => Ok(Self::$v),)* _ => Err(format!("bad {}: {s}", stringify!($t))) }
+            }
+        }
+    };
+}
+
+str_enum!(JobPhase { Running => "running", Paused => "paused", Completed => "completed", Cancelled => "cancelled" });
+str_enum!(DestState { Active => "active", Lost => "lost", Full => "full" });
+str_enum!(FdState { Pending => "pending", Writing => "writing", Written => "written", Verified => "verified", Failed => "failed" });
+
+fn sync_str(m: SyncMethod) -> &'static str {
+    match m {
+        SyncMethod::FullFsync => "full_fsync",
+        SyncMethod::Fsync => "fsync",
+        SyncMethod::FlushFileBuffers => "flush_file_buffers",
+    }
+}
+
+fn parse_sync(s: &str) -> Option<SyncMethod> {
+    Some(match s {
+        "full_fsync" => SyncMethod::FullFsync,
+        "fsync" => SyncMethod::Fsync,
+        "flush_file_buffers" => SyncMethod::FlushFileBuffers,
+        _ => return None,
+    })
+}
+
+fn conv_err(e: impl std::fmt::Display) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.to_string().into())
+}
+
+fn parse<T: FromStr>(s: String) -> Result<T>
+where
+    T::Err: std::fmt::Display,
+{
+    s.parse::<T>().map_err(conv_err)
+}
+
+pub(crate) fn digest_to_str(d: &Digest) -> String {
+    d.to_string()
+}
+
+pub(crate) fn digest_from_str(s: &str) -> Result<Digest> {
+    let (algo, hex) = s
+        .split_once(':')
+        .ok_or_else(|| conv_err("digest without algo"))?;
+    let algo = HashAlgo::from_str(algo).map_err(conv_err)?;
+    if hex.len() % 2 != 0 {
+        return Err(conv_err("odd hex"));
+    }
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+        .collect::<std::result::Result<Vec<u8>, _>>()
+        .map_err(conv_err)?;
+    Ok(Digest { algo, bytes })
+}
+
+fn opt_digest(s: Option<String>) -> Result<Option<Digest>> {
+    s.map(|s| digest_from_str(&s)).transpose()
+}
+
+/// Paths are stored as their exact OS bytes (plan §5.1: store original bytes).
+#[cfg(unix)]
+pub(crate) fn path_to_bytes(p: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    p.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+pub(crate) fn path_from_bytes(b: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(b))
+}
+
+#[cfg(windows)]
+pub(crate) fn path_to_bytes(p: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    p.as_os_str()
+        .encode_wide()
+        .flat_map(|u| u.to_le_bytes())
+        .collect()
+}
+
+#[cfg(windows)]
+pub(crate) fn path_from_bytes(b: &[u8]) -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    let wide: Vec<u16> = b
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    PathBuf::from(std::ffi::OsString::from_wide(&wide))
+}
+
+fn time_to_parts(t: SystemTime) -> (i64, i64) {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
+        Err(e) => {
+            let d = e.duration();
+            // Before 1970: floor to the second below, keep nanos positive.
+            let (s, n) = (d.as_secs() as i64, d.subsec_nanos() as i64);
+            if n == 0 {
+                (-s, 0)
+            } else {
+                (-s - 1, 1_000_000_000 - n)
+            }
+        }
+    }
+}
+
+fn time_from_parts(secs: i64, nanos: i64) -> SystemTime {
+    if secs >= 0 {
+        UNIX_EPOCH + Duration::new(secs as u64, nanos as u32)
+    } else {
+        UNIX_EPOCH - Duration::from_secs((-secs) as u64) + Duration::from_nanos(nanos as u64)
+    }
+}
+
+fn now_unix() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// A short, sortable, unique-enough job id: `YYYYMMDD-HHMMSS-xxxx` (UTC).
+pub fn new_job_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, mo, d, h, mi, s) = civil_from_unix(secs as i64);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    );
+    hasher.write_u32(std::process::id());
+    format!(
+        "{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}-{:04x}",
+        hasher.finish() & 0xffff
+    )
+}
+
+/// UTC civil time from a Unix timestamp (Howard Hinnant's algorithm).
+pub(crate) fn civil_from_unix(t: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = t.div_euclid(86_400);
+    let secs = t.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (
+        y,
+        m,
+        d,
+        (secs / 3600) as u32,
+        ((secs % 3600) / 60) as u32,
+        (secs % 60) as u32,
+    )
+}
+
+/// Where the journal lives: `$WRANGLE_HOME/wrangle.db`, else the platform's
+/// per-user data folder.
+pub fn default_path() -> PathBuf {
+    if let Some(h) = std::env::var_os("WRANGLE_HOME") {
+        return PathBuf::from(h).join("wrangle.db");
+    }
+    let base = if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/Application Support/Wrangle"))
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Wrangle"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(|x| PathBuf::from(x).join("wrangle"))
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/wrangle"))
+            })
+    };
+    base.unwrap_or_else(|| PathBuf::from(".wrangle"))
+        .join("wrangle.db")
+}
+
+// ---------------------------------------------------------------------------
+// Journal
+// ---------------------------------------------------------------------------
+
+pub struct Journal {
+    conn: Connection,
+}
+
+impl Journal {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    /// An in-memory journal (tests, `--no-journal` runs).
+    pub fn in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        // On macOS, also issue F_FULLFSYNC for the journal itself.
+        conn.pragma_update(None, "fullfsync", "ON")?;
+        conn.busy_timeout(Duration::from_secs(10))?;
+        let v: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if v == 0 {
+            conn.execute_batch(SCHEMA)?;
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        } else if v != SCHEMA_VERSION {
+            return Err(conv_err(format!(
+                "journal schema version {v} is newer than this Wrangle ({SCHEMA_VERSION})"
+            )));
+        }
+        Ok(Journal { conn })
+    }
+
+    pub fn create_job(&mut self, data: &JobData) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let j = &data.job;
+        let created = j
+            .created
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0) as i64;
+        tx.execute(
+            "INSERT INTO jobs (id, created_unix, source, source_display, mode, algo, chunk_size, \
+             buffers, ignore_json, fingerprint, phase, reason) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                j.id,
+                created,
+                path_to_bytes(&j.source),
+                j.source.to_string_lossy(),
+                j.mode.as_str(),
+                j.algo.name(),
+                j.chunk_size as i64,
+                j.buffers as i64,
+                serde_json::to_string(&j.ignore).expect("strings serialise"),
+                j.fingerprint,
+                j.phase.as_str(),
+                j.reason,
+            ],
+        )?;
+        for (i, d) in data.dests.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO destinations (job_id, idx, parent, root, root_display, state, reason, sync_method) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    j.id,
+                    i as i64,
+                    path_to_bytes(&d.parent),
+                    path_to_bytes(&d.root),
+                    d.root.to_string_lossy(),
+                    d.state.as_str(),
+                    d.reason,
+                    d.sync_method.map(sync_str),
+                ],
+            )?;
+        }
+        {
+            let mut fstmt = tx.prepare(
+                "INSERT INTO files (job_id, idx, rel, rel_display, size, mtime_secs, mtime_nanos) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            )?;
+            let mut dstmt = tx.prepare(
+                "INSERT INTO file_dest (job_id, file_idx, dest_idx, state, attempts) VALUES (?1,?2,?3,?4,0)",
+            )?;
+            for (i, f) in data.files.iter().enumerate() {
+                let (s, n) = time_to_parts(f.mtime);
+                fstmt.execute(params![
+                    j.id,
+                    i as i64,
+                    path_to_bytes(&f.rel),
+                    f.rel.to_string_lossy(),
+                    f.size as i64,
+                    s,
+                    n
+                ])?;
+                for (d, fd) in f.dests.iter().enumerate() {
+                    dstmt.execute(params![j.id, i as i64, d as i64, fd.state.as_str()])?;
+                }
+            }
+        }
+        tx.commit()
+    }
+
+    pub fn load(&self, id: &str) -> Result<Option<JobData>> {
+        let job = self
+            .conn
+            .query_row(
+                "SELECT id, created_unix, source, mode, algo, chunk_size, buffers, ignore_json, \
+                 fingerprint, phase, reason FROM jobs WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, created, source, mode, algo, chunk, bufs, ignore, fp, phase, reason)) = job
+        else {
+            return Ok(None);
+        };
+        let job = JobRow {
+            id: id.clone(),
+            created: UNIX_EPOCH + Duration::from_secs(created.max(0) as u64),
+            source: path_from_bytes(&source),
+            mode: parse(mode)?,
+            algo: parse(algo)?,
+            chunk_size: chunk as usize,
+            buffers: bufs as usize,
+            ignore: serde_json::from_str(&ignore).map_err(conv_err)?,
+            fingerprint: fp,
+            phase: parse(phase)?,
+            reason,
+        };
+
+        let mut stmt = self.conn.prepare(
+            "SELECT parent, root, state, reason, sync_method FROM destinations WHERE job_id = ?1 ORDER BY idx",
+        )?;
+        let dests = stmt
+            .query_map(params![id], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .map(|row| {
+                let (p, root, st, reason, sm) = row?;
+                Ok(DestRow {
+                    parent: path_from_bytes(&p),
+                    root: path_from_bytes(&root),
+                    state: parse(st)?,
+                    reason,
+                    sync_method: sm.as_deref().and_then(parse_sync),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT rel, size, mtime_secs, mtime_nanos, source_hash, source_verify_hash, source_error \
+             FROM files WHERE job_id = ?1 ORDER BY idx",
+        )?;
+        let mut files = stmt
+            .query_map(params![id], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                ))
+            })?
+            .map(|row| {
+                let (rel, size, s, n, sh, svh, se) = row?;
+                Ok(FileRow {
+                    rel: path_from_bytes(&rel),
+                    size: size as u64,
+                    mtime: time_from_parts(s, n),
+                    source_hash: opt_digest(sh)?,
+                    source_verify_hash: opt_digest(svh)?,
+                    source_error: se,
+                    dests: Vec::new(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT file_idx, dest_idx, state, hash, error, attempts FROM file_dest \
+             WHERE job_id = ?1 ORDER BY file_idx, dest_idx",
+        )?;
+        let rows = stmt.query_map(params![id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (fi, di, st, h, e, a) = row?;
+            let f = files
+                .get_mut(fi as usize)
+                .ok_or_else(|| conv_err("file index"))?;
+            if f.dests.len() != di as usize {
+                return Err(conv_err("destination index gap"));
+            }
+            f.dests.push(FileDest {
+                state: parse(st)?,
+                hash: opt_digest(h)?,
+                error: e,
+                attempts: a as u32,
+            });
+        }
+        Ok(Some(JobData { job, dests, files }))
+    }
+
+    pub fn set_phase(&mut self, id: &str, phase: JobPhase, reason: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET phase = ?2, reason = ?3 WHERE id = ?1",
+            params![id, phase.as_str(), reason],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_dest(&mut self, id: &str, d: usize, row: &DestRow) -> Result<()> {
+        self.conn.execute(
+            "UPDATE destinations SET state = ?3, reason = ?4, sync_method = ?5 WHERE job_id = ?1 AND idx = ?2",
+            params![id, d as i64, row.state.as_str(), row.reason, row.sync_method.map(sync_str)],
+        )?;
+        Ok(())
+    }
+
+    /// Persists a file's source fields and the given destination states in
+    /// one transaction.
+    pub fn save_file(&mut self, id: &str, idx: usize, f: &FileRow, dests: &[usize]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE files SET source_hash = ?3, source_verify_hash = ?4, source_error = ?5 \
+             WHERE job_id = ?1 AND idx = ?2",
+            params![
+                id,
+                idx as i64,
+                f.source_hash.as_ref().map(digest_to_str),
+                f.source_verify_hash.as_ref().map(digest_to_str),
+                f.source_error
+            ],
+        )?;
+        for &d in dests {
+            let fd = &f.dests[d];
+            tx.execute(
+                "UPDATE file_dest SET state = ?4, hash = ?5, error = ?6, attempts = ?7 \
+                 WHERE job_id = ?1 AND file_idx = ?2 AND dest_idx = ?3",
+                params![
+                    id,
+                    idx as i64,
+                    d as i64,
+                    fd.state.as_str(),
+                    fd.hash.as_ref().map(digest_to_str),
+                    fd.error,
+                    fd.attempts as i64
+                ],
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub fn log(&mut self, id: &str, kind: &str, detail: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO events (job_id, ts_unix, kind, detail) VALUES (?1, ?2, ?3, ?4)",
+            params![id, now_unix(), kind, detail],
+        )?;
+        Ok(())
+    }
+
+    /// Most recent first.
+    pub fn list_jobs(&self, limit: usize) -> Result<Vec<JobSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, source_display, phase, reason FROM jobs \
+             ORDER BY created_unix DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(JobSummary {
+                id: r.get(0)?,
+                source: r.get(1)?,
+                phase: r.get(2)?,
+                reason: r.get(3)?,
+            })
+        })?;
+        rows.collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_time() {
+        assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(civil_from_unix(1_764_765_123), (2025, 12, 3, 12, 32, 3));
+        assert_eq!(civil_from_unix(951_782_400), (2000, 2, 29, 0, 0, 0));
+    }
+
+    #[test]
+    fn time_roundtrip() {
+        for t in [
+            UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789),
+            UNIX_EPOCH - Duration::new(10, 250),
+            UNIX_EPOCH - Duration::from_secs(5),
+            UNIX_EPOCH,
+        ] {
+            let (s, n) = time_to_parts(t);
+            assert_eq!(time_from_parts(s, n), t);
+        }
+    }
+
+    #[test]
+    fn digest_roundtrip() {
+        let mut h = HashAlgo::Xxh64.hasher();
+        h.update(b"abc");
+        let d = h.finish();
+        assert_eq!(digest_from_str(&digest_to_str(&d)).unwrap(), d);
+    }
+}

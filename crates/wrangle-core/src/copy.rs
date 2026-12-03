@@ -1,5 +1,5 @@
-//! The copy stage: read the source once, fan out to every destination and the
-//! hasher (plan §3.2).
+//! The copy pass: read the source once, fan out to every destination that
+//! still needs the file and to the hasher (plan §3.2).
 //!
 //! ```text
 //!            ┌─► hasher            (H_src)
@@ -7,23 +7,31 @@
 //!            └─► dest N writer ─► …
 //! ```
 //!
-//! The reader runs on the calling thread. Each consumer has a bounded
-//! channel, so the reader runs at the speed of the slowest consumer and memory
-//! is bounded by the buffer pool. A failing destination keeps draining its
-//! channel, so it never stalls the others.
+//! The reader runs on the calling thread and owns the journal. Each consumer
+//! has a bounded channel, so the reader runs at the speed of the slowest
+//! consumer and memory is bounded by the buffer pool. A failing destination
+//! keeps draining its channel, so it never stalls the others.
+//!
+//! Journal discipline: a file is marked `writing` (committed) before its first
+//! byte is sent, and `written` only after every targeted writer has flushed
+//! and renamed it and the hasher has produced `H_src`.
 
-use crate::preflight::Plan;
-use crate::scan::Scan;
-use crate::{DestFile, DestStatus, Event, FileResult, JobSpec, Stage, Throttle};
+use crate::engine::Ctx;
+use crate::io::{SharedIo, WriteFile};
+use crate::journal::{DestState, FdState};
+use crate::{Event, JobError, Stage, Throttle};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 use wrangle_hash::{Digest, HashAlgo};
-use wrangle_io::{BufPool, CacheBypass, DestWriter, PooledBuf, SyncMethod, UncachedReader};
+use wrangle_io::{BufPool, PooledBuf, SyncMethod};
 
 const CHANNEL_DEPTH: usize = 4;
+const READ_ATTEMPTS: u32 = 3;
 
 enum Msg {
     Begin(usize),
@@ -35,260 +43,493 @@ enum Msg {
 enum WriteResult {
     Done(SyncMethod),
     Failed(String),
-    /// The source failed; the partial temp file was removed.
+    /// The destination itself dropped out (unplugged, full). The file stays
+    /// pending for that destination.
+    Unavailable(DestState, String),
+    /// The source failed or the job stopped; the temp file was removed.
     Aborted,
 }
 
-pub(crate) struct CopyOutput {
-    pub files: Vec<FileResult>,
-    pub sync_methods: Vec<Option<SyncMethod>>,
-    pub bytes_written: Vec<u64>,
-    pub source_bypass: Option<CacheBypass>,
-    pub time: Duration,
+struct InFlight {
+    targets: Vec<usize>,
+    results: Vec<(usize, WriteResult)>,
+    hash: Option<Option<Digest>>,
 }
 
-pub(crate) fn copy(
-    spec: &JobSpec,
-    scan: &Scan,
-    plan: &Plan,
-    total: u64,
-    on_event: &mut dyn FnMut(&Event),
-) -> CopyOutput {
-    let started = Instant::now();
-    let n_dest = plan.roots.len();
-    let mut files: Vec<FileResult> = scan
-        .files
-        .iter()
-        .map(|f| FileResult {
-            path: f.rel.to_string_lossy().into_owned(),
-            size: f.size,
-            source_hash: None,
-            source_verify_hash: None,
-            source_error: None,
-            destinations: vec![
-                DestFile {
-                    status: DestStatus::Pending,
-                    hash: None,
-                };
-                n_dest
-            ],
+impl InFlight {
+    fn complete(&self) -> bool {
+        self.hash.is_some() && self.results.len() == self.targets.len()
+    }
+}
+
+struct Pipeline {
+    senders: Vec<Option<Sender<Msg>>>,
+    hasher: Option<Sender<Msg>>,
+    res_rx: Receiver<(usize, usize, WriteResult)>,
+    hash_rx: Receiver<(usize, Option<Digest>)>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+    unavailable: Arc<Vec<AtomicBool>>,
+    inflight: BTreeMap<usize, InFlight>,
+}
+
+pub(crate) fn copy_pass(ctx: &mut Ctx, dirs: &[PathBuf]) -> Result<(), JobError> {
+    let n_dest = ctx.data.dests.len();
+    let work: Vec<usize> = (0..ctx.data.files.len())
+        .filter(|&i| {
+            let f = &ctx.data.files[i];
+            f.source_error.is_none()
+                && (0..n_dest).any(|d| f.dests[d].state == FdState::Pending && ctx.dest_active(d))
         })
         .collect();
-
-    // Create each destination root (fresh: preflight checked it doesn't
-    // exist) and the full folder tree, including empty folders.
-    let mut dest_ok = vec![true; n_dest];
-    let mut dest_err: Vec<Option<String>> = vec![None; n_dest];
-    for (i, root) in plan.roots.iter().enumerate() {
-        let res = std::fs::create_dir(root).and_then(|_| {
-            scan.dirs
-                .iter()
-                .try_for_each(|d| std::fs::create_dir_all(root.join(d)))
-        });
-        if let Err(e) = res {
-            dest_ok[i] = false;
-            dest_err[i] = Some(format!("cannot create folders: {e}"));
-        }
+    if work.is_empty() {
+        return Ok(());
     }
+    let started = Instant::now();
+    let total: u64 = work.iter().map(|&i| ctx.data.files[i].size).sum();
 
-    let pool = BufPool::new(spec.buffers.max(CHANNEL_DEPTH + 2), spec.chunk_size);
-    // Unbounded: one small message per file, and consumers must never block
-    // on reporting a result while the reader is blocked on them.
-    let (res_tx, res_rx) = unbounded::<(usize, usize, WriteResult)>();
-    let (hash_tx, hash_rx) = unbounded::<(usize, Option<Digest>)>();
-
-    let mut senders: Vec<Sender<Msg>> = Vec::new();
-    let mut handles = Vec::new();
-
-    for (i, root) in plan.roots.iter().enumerate() {
-        let (tx, rx) = bounded::<Msg>(CHANNEL_DEPTH);
-        senders.push(tx);
-        let root = root.clone();
-        let entries: Vec<(PathBuf, SystemTime)> = scan
-            .files
-            .iter()
-            .map(|f| (f.rel.clone(), f.mtime))
-            .collect();
-        let res_tx = res_tx.clone();
-        let broken = dest_err[i].clone();
-        handles.push(
-            std::thread::Builder::new()
-                .name(format!("writer-{i}"))
-                .spawn(move || writer(i, &root, &entries, broken, rx, res_tx))
-                .expect("spawn writer"),
-        );
-    }
-    drop(res_tx);
-
-    let (htx, hrx) = bounded::<Msg>(CHANNEL_DEPTH);
-    senders.push(htx);
-    let algo = spec.algo;
-    let hasher_handle = std::thread::Builder::new()
-        .name("hasher".into())
-        .spawn(move || hasher(algo, hrx, hash_tx))
-        .expect("spawn hasher");
-
-    // ---- reader (this thread) ----
+    let mut p = spawn(ctx);
+    let pool = BufPool::new(
+        ctx.data.job.buffers.max(CHANNEL_DEPTH + 2),
+        ctx.data.job.chunk_size,
+    );
     let mut done = 0u64;
     let mut throttle = Throttle::new();
-    let mut source_bypass = None;
-    let send_all = |m: &dyn Fn() -> Msg| {
-        for s in &senders {
-            // A consumer only disconnects if its thread panicked; the
-            // join below surfaces that.
-            let _ = s.send(m());
-        }
-    };
 
-    for (idx, entry) in scan.files.iter().enumerate() {
-        let path = spec.source.join(&entry.rel);
-        let mut reader = match UncachedReader::open(&path) {
-            Ok(r) => r,
-            Err(e) => {
-                fail_source(&mut files[idx], format!("cannot open: {e}"), on_event);
-                continue;
+    'files: for &idx in &work {
+        if ctx.check_control() {
+            break;
+        }
+        absorb(ctx, &mut p, false)?;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let targets: Vec<usize> = (0..n_dest)
+                .filter(|&d| {
+                    ctx.data.files[idx].dests[d].state == FdState::Pending
+                        && ctx.dest_active(d)
+                        && !p.unavailable[d].load(Ordering::SeqCst)
+                })
+                .collect();
+            if targets.is_empty() {
+                continue 'files;
             }
-        };
-        source_bypass.get_or_insert(reader.bypass());
-        if reader.size() != entry.size {
-            fail_source(
-                &mut files[idx],
-                "source changed since scan (size)".into(),
-                on_event,
-            );
+            let end = read_file(
+                ctx,
+                &mut p,
+                &pool,
+                idx,
+                &targets,
+                &mut done,
+                total,
+                &mut throttle,
+            )?;
+            match end {
+                ReadEnd::Ok | ReadEnd::Changed => continue 'files,
+                ReadEnd::Stopped => break 'files,
+                ReadEnd::Error(e) => {
+                    // Settle this attempt (temp files removed) before retrying.
+                    absorb_until(ctx, &mut p, idx)?;
+                    if !ctx.source_present() {
+                        let reason = format!(
+                            "source {} disappeared: re-insert the card and resume",
+                            ctx.data.job.source.display()
+                        );
+                        ctx.pause(reason);
+                        break 'files;
+                    }
+                    let path = ctx.data.files[idx].rel.to_string_lossy().into_owned();
+                    if attempt < READ_ATTEMPTS {
+                        ctx.emit(Event::Retry {
+                            path,
+                            destination: None,
+                            attempt,
+                            reason: format!("read error: {e}"),
+                        });
+                        let wait = ctx.opts.retry_backoff * 2u32.pow(attempt - 1);
+                        if sleep_unless_stopped(ctx, wait) {
+                            break 'files;
+                        }
+                        continue;
+                    }
+                    let reason = format!("read error after {READ_ATTEMPTS} attempts: {e}");
+                    fail_source(ctx, idx, reason)?;
+                    continue 'files;
+                }
+            }
+        }
+    }
+
+    // Close the pipeline and settle every result.
+    p.senders.clear();
+    p.hasher = None;
+    for h in std::mem::take(&mut p.handles) {
+        h.join().expect("copy worker panicked");
+    }
+    absorb(ctx, &mut p, true)?;
+    debug_assert!(p.inflight.is_empty());
+
+    // Make the renames durable: flush every folder written into, once.
+    for d in 0..n_dest {
+        if !ctx.dest_active(d) {
             continue;
         }
-
-        send_all(&|| Msg::Begin(idx));
-        let mut ok = true;
-        loop {
-            let mut buf = pool.take();
-            match reader.read_chunk(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    done += n as u64;
-                    let shared = Arc::new(buf);
-                    send_all(&|| Msg::Data(Arc::clone(&shared)));
-                    if throttle.ready() {
-                        on_event(&Event::Progress {
-                            stage: Stage::Copy,
-                            done_bytes: done,
-                            total_bytes: total,
-                        });
-                    }
-                }
-                Err(e) => {
-                    // Phase 0: no read retries yet (plan §5.2 asks for 3).
-                    fail_source(&mut files[idx], format!("read error: {e}"), on_event);
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok && !unchanged(&path, entry.size, entry.mtime) {
-            fail_source(
-                &mut files[idx],
-                "source modified during copy".into(),
-                on_event,
-            );
-            ok = false;
-        }
-        send_all(&|| Msg::End(ok));
-    }
-    drop(senders);
-
-    for h in handles {
-        h.join().expect("writer thread panicked");
-    }
-    hasher_handle.join().expect("hasher thread panicked");
-    let writes: Vec<_> = res_rx.iter().collect();
-    let hashes: Vec<_> = hash_rx.iter().collect();
-
-    for (idx, digest) in hashes {
-        files[idx].source_hash = digest;
-    }
-
-    let mut sync_methods = vec![None; n_dest];
-    for (idx, d, r) in writes {
-        match r {
-            WriteResult::Done(m) => {
-                sync_methods[d].get_or_insert(m);
-                files[idx].destinations[d].status = DestStatus::Copied;
-            }
-            WriteResult::Failed(reason) => {
-                on_event(&Event::FileFailed {
-                    path: files[idx].path.clone(),
-                    destination: Some(d),
-                    reason: reason.clone(),
-                });
-                files[idx].destinations[d].status = DestStatus::Failed(reason);
-            }
-            WriteResult::Aborted => {}
-        }
-    }
-
-    // Make the renames durable: flush every folder we wrote into, once.
-    for (d, root) in plan.roots.iter().enumerate() {
-        let dirs: BTreeSet<PathBuf> = std::iter::once(root.clone())
-            .chain(scan.dirs.iter().map(|x| root.join(x)))
-            .collect();
-        for dir in dirs.iter().rev() {
-            if let Err(e) = wrangle_io::sync_dir(dir) {
-                for f in files.iter_mut() {
-                    let st = &mut f.destinations[d].status;
-                    if *st == DestStatus::Copied {
-                        *st = DestStatus::Failed(format!(
-                            "cannot flush folder {}: {e}",
-                            dir.display()
-                        ));
-                    }
+        let root = ctx.data.dests[d].root.clone();
+        let mut folders: Vec<PathBuf> = dirs.iter().map(|x| root.join(x)).collect();
+        folders.sort();
+        folders.insert(0, root.clone());
+        for dir in folders.iter().rev() {
+            if let Err(e) = ctx.opts.io.sync_dir(dir) {
+                if !root.is_dir() {
+                    let reason = format!("lost while flushing folders: {e}");
+                    ctx.dest_unavailable(d, DestState::Lost, reason)?;
+                } else {
+                    // Not fatal: a non-durable rename is caught on resume
+                    // (`written` but missing → copied again).
+                    ctx.log("dir_sync_failed", &format!("{}: {e}", dir.display()))?;
                 }
                 break;
             }
         }
-        if let Some(parent) = root.parent() {
-            let _ = wrangle_io::sync_dir(parent);
-        }
     }
 
-    let bytes_written = (0..n_dest)
-        .map(|d| {
-            files
-                .iter()
-                .filter(|f| f.destinations[d].status == DestStatus::Copied)
-                .map(|f| f.size)
-                .sum()
-        })
-        .collect();
-
-    on_event(&Event::Progress {
+    ctx.emit(Event::Progress {
         stage: Stage::Copy,
         done_bytes: done,
         total_bytes: total,
     });
+    ctx.copy_time += started.elapsed();
+    Ok(())
+}
 
-    CopyOutput {
-        files,
-        sync_methods,
-        bytes_written,
-        source_bypass,
-        time: started.elapsed(),
+enum ReadEnd {
+    Ok,
+    /// Source changed (size at open, or modified during the read): file failed.
+    Changed,
+    Stopped,
+    Error(io::Error),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_file(
+    ctx: &mut Ctx,
+    p: &mut Pipeline,
+    pool: &BufPool,
+    idx: usize,
+    targets: &[usize],
+    done: &mut u64,
+    total: u64,
+    throttle: &mut Throttle,
+) -> Result<ReadEnd, JobError> {
+    let (rel, size, mtime) = {
+        let f = &ctx.data.files[idx];
+        (f.rel.clone(), f.size, f.mtime)
+    };
+    let path = ctx.data.job.source.join(&rel);
+    let mut reader = match ctx.opts.io.open_read(&path) {
+        Ok(r) => r,
+        Err(e) => return Ok(ReadEnd::Error(e)),
+    };
+    ctx.note_bypass(reader.bypass());
+    if reader.size() != size {
+        fail_source(ctx, idx, "source changed since scan (size)".into())?;
+        return Ok(ReadEnd::Changed);
+    }
+
+    // Commit `writing` before the first byte goes out.
+    for &d in targets {
+        ctx.data.files[idx].dests[d].state = FdState::Writing;
+    }
+    ctx.save_file(idx, targets)?;
+    p.inflight.insert(
+        idx,
+        InFlight {
+            targets: targets.to_vec(),
+            results: Vec::new(),
+            hash: None,
+        },
+    );
+    send(p, targets, || Msg::Begin(idx));
+
+    let mut file_done = 0u64;
+    let end = loop {
+        if ctx.check_control() {
+            break ReadEnd::Stopped;
+        }
+        let mut buf = pool.take();
+        match reader.read_chunk(&mut buf) {
+            Ok(0) => break ReadEnd::Ok,
+            Ok(n) => {
+                file_done += n as u64;
+                let shared = Arc::new(buf);
+                send(p, targets, || Msg::Data(Arc::clone(&shared)));
+                if throttle.ready() {
+                    ctx.emit(Event::Progress {
+                        stage: Stage::Copy,
+                        done_bytes: *done + file_done,
+                        total_bytes: total,
+                    });
+                }
+            }
+            Err(e) => break ReadEnd::Error(e),
+        }
+    };
+    let end = match end {
+        ReadEnd::Ok if !unchanged(&path, size, mtime) => {
+            fail_source(ctx, idx, "source modified during copy".into())?;
+            ReadEnd::Changed
+        }
+        other => other,
+    };
+    send(p, targets, || Msg::End(matches!(end, ReadEnd::Ok)));
+    if matches!(end, ReadEnd::Ok) {
+        *done += file_done;
+    }
+    Ok(end)
+}
+
+fn send(p: &Pipeline, targets: &[usize], m: impl Fn() -> Msg) {
+    for &d in targets {
+        if let Some(s) = &p.senders[d] {
+            // A consumer only disconnects if its thread panicked; the join
+            // surfaces that.
+            let _ = s.send(m());
+        }
+    }
+    if let Some(h) = &p.hasher {
+        let _ = h.send(m());
     }
 }
 
-fn fail_source(f: &mut FileResult, reason: String, on_event: &mut dyn FnMut(&Event)) {
-    on_event(&Event::FileFailed {
-        path: f.path.clone(),
+fn fail_source(ctx: &mut Ctx, idx: usize, reason: String) -> Result<(), JobError> {
+    let path = ctx.data.files[idx].rel.to_string_lossy().into_owned();
+    ctx.emit(Event::FileFailed {
+        path,
         destination: None,
         reason: reason.clone(),
     });
-    f.source_error = Some(reason);
+    ctx.data.files[idx].source_error = Some(reason);
+    ctx.save_file(idx, &[])
+}
+
+/// Sleeps in small steps; returns true if a stop was requested meanwhile.
+fn sleep_unless_stopped(ctx: &mut Ctx, d: std::time::Duration) -> bool {
+    let until = Instant::now() + d;
+    loop {
+        if ctx.check_control() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20).min(until - now));
+    }
 }
 
 fn unchanged(path: &Path, size: u64, mtime: SystemTime) -> bool {
     match std::fs::metadata(path) {
         Ok(m) => m.len() == size && m.modified().ok() == Some(mtime),
         Err(_) => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------
+
+fn take_result(p: &mut Pipeline, (idx, d, r): (usize, usize, WriteResult)) {
+    p.inflight
+        .get_mut(&idx)
+        .expect("result for an in-flight file")
+        .results
+        .push((d, r));
+}
+
+fn take_hash(p: &mut Pipeline, (idx, h): (usize, Option<Digest>)) {
+    p.inflight
+        .get_mut(&idx)
+        .expect("hash for an in-flight file")
+        .hash = Some(h);
+}
+
+/// Waits for at least one result message.
+fn wait_one(p: &mut Pipeline) {
+    crossbeam_channel::select! {
+        recv(p.res_rx) -> m => if let Ok(m) = m { take_result(p, m) },
+        recv(p.hash_rx) -> m => if let Ok(m) = m { take_hash(p, m) },
+    }
+}
+
+/// Applies finished results to the journal. With `block`, waits until every
+/// in-flight file has settled (the pipeline must be closed first).
+fn absorb(ctx: &mut Ctx, p: &mut Pipeline, block: bool) -> Result<(), JobError> {
+    loop {
+        while let Ok(m) = p.res_rx.try_recv() {
+            take_result(p, m);
+        }
+        while let Ok(m) = p.hash_rx.try_recv() {
+            take_hash(p, m);
+        }
+        let ready: Vec<usize> = p
+            .inflight
+            .iter()
+            .filter(|(_, f)| f.complete())
+            .map(|(i, _)| *i)
+            .collect();
+        for idx in ready {
+            let f = p.inflight.remove(&idx).expect("present");
+            settle(ctx, idx, f)?;
+        }
+        if !block || p.inflight.is_empty() {
+            return Ok(());
+        }
+        wait_one(p);
+    }
+}
+
+/// Waits until one specific file has settled (the pipeline stays open).
+fn absorb_until(ctx: &mut Ctx, p: &mut Pipeline, idx: usize) -> Result<(), JobError> {
+    loop {
+        absorb(ctx, p, false)?;
+        if !p.inflight.contains_key(&idx) {
+            return Ok(());
+        }
+        wait_one(p);
+    }
+}
+
+fn settle(ctx: &mut Ctx, idx: usize, f: InFlight) -> Result<(), JobError> {
+    let hash = f.hash.expect("complete");
+    let path = ctx.data.files[idx].rel.to_string_lossy().into_owned();
+    let mut unstable = false;
+    if let Some(h) = &hash {
+        match ctx.data.files[idx].source_hash.clone() {
+            // An earlier run already read this file with a different result.
+            Some(prev) if &prev != h => {
+                unstable = true;
+                let reason = format!(
+                    "source read is unstable: this read gave {}, an earlier read gave {}. \
+                     Swap reader/cable/port and re-run.",
+                    h.hex(),
+                    prev.hex()
+                );
+                ctx.emit(Event::FileFailed {
+                    path: path.clone(),
+                    destination: None,
+                    reason: reason.clone(),
+                });
+                ctx.data.files[idx].source_error = Some(reason);
+            }
+            Some(_) => {}
+            None => ctx.data.files[idx].source_hash = Some(h.clone()),
+        }
+    }
+
+    let mut unavailable = Vec::new();
+    let mut new_sync = Vec::new();
+    for (d, r) in f.results {
+        let fd = &mut ctx.data.files[idx].dests[d];
+        match r {
+            WriteResult::Done(m) if hash.is_some() => {
+                fd.attempts += 1;
+                if unstable {
+                    fd.state = FdState::Failed;
+                    fd.error = Some("written from an unstable source read".into());
+                } else {
+                    fd.state = FdState::Written;
+                    fd.error = None;
+                }
+                new_sync.push((d, m));
+            }
+            // A writer only renames on End(true), and the hasher then always
+            // produces a hash; treat anything else as aborted.
+            WriteResult::Done(_) | WriteResult::Aborted => fd.state = FdState::Pending,
+            WriteResult::Failed(reason) => {
+                fd.attempts += 1;
+                fd.state = FdState::Failed;
+                fd.error = Some(reason.clone());
+                ctx.emit(Event::FileFailed {
+                    path: path.clone(),
+                    destination: Some(d),
+                    reason,
+                });
+            }
+            WriteResult::Unavailable(state, reason) => {
+                fd.state = FdState::Pending;
+                unavailable.push((d, state, reason));
+            }
+        }
+    }
+    ctx.save_file(idx, &f.targets)?;
+    for (d, m) in new_sync {
+        if ctx.data.dests[d].sync_method.is_none() {
+            ctx.data.dests[d].sync_method = Some(m);
+            ctx.save_dest(d)?;
+        }
+    }
+    for (d, state, reason) in unavailable {
+        ctx.dest_unavailable(d, state, reason)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Worker threads
+// ---------------------------------------------------------------------------
+
+fn spawn(ctx: &Ctx) -> Pipeline {
+    let n_dest = ctx.data.dests.len();
+    let (res_tx, res_rx) = unbounded();
+    let (hash_tx, hash_rx) = unbounded();
+    let unavailable: Arc<Vec<AtomicBool>> =
+        Arc::new((0..n_dest).map(|_| AtomicBool::new(false)).collect());
+    let entries: Arc<Vec<(PathBuf, SystemTime)>> = Arc::new(
+        ctx.data
+            .files
+            .iter()
+            .map(|f| (f.rel.clone(), f.mtime))
+            .collect(),
+    );
+    let mut senders = Vec::new();
+    let mut handles = Vec::new();
+    for d in 0..n_dest {
+        if !ctx.dest_active(d) {
+            senders.push(None);
+            continue;
+        }
+        let (tx, rx) = bounded::<Msg>(CHANNEL_DEPTH);
+        senders.push(Some(tx));
+        let w = Writer {
+            d,
+            root: ctx.data.dests[d].root.clone(),
+            entries: Arc::clone(&entries),
+            io: Arc::clone(&ctx.opts.io),
+            unavailable: Arc::clone(&unavailable),
+            out: res_tx.clone(),
+        };
+        handles.push(
+            std::thread::Builder::new()
+                .name(format!("writer-{d}"))
+                .spawn(move || w.run(rx))
+                .expect("spawn writer"),
+        );
+    }
+    let (htx, hrx) = bounded::<Msg>(CHANNEL_DEPTH);
+    let algo = ctx.data.job.algo;
+    handles.push(
+        std::thread::Builder::new()
+            .name("hasher".into())
+            .spawn(move || hasher(algo, hrx, hash_tx))
+            .expect("spawn hasher"),
+    );
+    Pipeline {
+        senders,
+        hasher: Some(htx),
+        res_rx,
+        hash_rx,
+        handles,
+        unavailable,
+        inflight: BTreeMap::new(),
     }
 }
 
@@ -311,94 +552,132 @@ fn hasher(algo: HashAlgo, rx: Receiver<Msg>, out: Sender<(usize, Option<Digest>)
     }
 }
 
-fn temp_name(final_path: &Path) -> PathBuf {
+pub(crate) fn temp_name(final_path: &Path) -> PathBuf {
     let name = final_path.file_name().unwrap_or_default().to_string_lossy();
     final_path.with_file_name(format!(".{name}.wrangle-part"))
 }
 
-struct Current {
-    idx: usize,
-    writer: Option<DestWriter>,
-    temp: PathBuf,
-    error: Option<String>,
+struct Writer {
+    d: usize,
+    root: PathBuf,
+    entries: Arc<Vec<(PathBuf, SystemTime)>>,
+    io: SharedIo,
+    unavailable: Arc<Vec<AtomicBool>>,
+    out: Sender<(usize, usize, WriteResult)>,
 }
 
-fn writer(
-    d: usize,
-    root: &Path,
-    entries: &[(PathBuf, SystemTime)],
-    broken: Option<String>,
-    rx: Receiver<Msg>,
-    out: Sender<(usize, usize, WriteResult)>,
-) {
-    let mut cur: Option<Current> = None;
-    for m in rx {
-        match m {
-            Msg::Begin(idx) => {
-                let final_path = root.join(&entries[idx].0);
-                let temp = temp_name(&final_path);
-                let (writer, error) = match &broken {
-                    Some(e) => (None, Some(e.clone())),
-                    None => match DestWriter::create_new(&temp) {
-                        Ok(w) => (Some(w), None),
-                        Err(e) => (None, Some(format!("cannot create {}: {e}", temp.display()))),
-                    },
-                };
-                cur = Some(Current {
-                    idx,
-                    writer,
-                    temp,
-                    error,
-                });
-            }
-            Msg::Data(buf) => {
-                if let Some(c) = cur.as_mut() {
-                    if let Some(w) = c.writer.as_mut() {
-                        if let Err(e) = w.write_all(&buf) {
-                            c.error = Some(format!("write error: {e}"));
-                            c.writer = None;
-                            let _ = std::fs::remove_file(&c.temp);
+struct Current {
+    idx: usize,
+    file: Option<Box<dyn WriteFile>>,
+    temp: PathBuf,
+    created: bool,
+    problem: Option<WriteResult>,
+}
+
+impl Writer {
+    /// Classifies an I/O error: is the destination gone or full, or did just
+    /// this file fail?
+    fn classify(&self, what: &str, e: io::Error) -> WriteResult {
+        let msg = format!("{what}: {e}");
+        let r = if e.kind() == io::ErrorKind::StorageFull {
+            WriteResult::Unavailable(DestState::Full, msg)
+        } else if !self.root.is_dir() {
+            WriteResult::Unavailable(DestState::Lost, msg)
+        } else {
+            WriteResult::Failed(msg)
+        };
+        if matches!(r, WriteResult::Unavailable(..)) {
+            self.unavailable[self.d].store(true, Ordering::SeqCst);
+        }
+        r
+    }
+
+    fn run(self, rx: Receiver<Msg>) {
+        let mut cur: Option<Current> = None;
+        for m in rx {
+            match m {
+                Msg::Begin(idx) => cur = Some(self.begin(idx)),
+                Msg::Data(buf) => {
+                    if let Some(c) = cur.as_mut() {
+                        if let Some(f) = c.file.as_mut() {
+                            if let Err(e) = f.write_all(&buf) {
+                                c.file = None;
+                                c.problem = Some(self.classify("write error", e));
+                            }
                         }
                     }
                 }
-            }
-            Msg::End(source_ok) => {
-                let Some(c) = cur.take() else { continue };
-                let created = c.writer.is_some();
-                let result = if !source_ok {
-                    WriteResult::Aborted
-                } else if let Some(e) = c.error {
-                    WriteResult::Failed(e)
-                } else {
-                    let w = c.writer.expect("writer present without error");
-                    let final_path = root.join(&entries[c.idx].0);
-                    match finish(w, &c.temp, &final_path, entries[c.idx].1) {
-                        Ok(m) => WriteResult::Done(m),
-                        Err(e) => WriteResult::Failed(e),
+                Msg::End(source_ok) => {
+                    let Some(c) = cur.take() else { continue };
+                    let result = match (source_ok, c.problem) {
+                        (false, Some(WriteResult::Unavailable(s, m))) => {
+                            WriteResult::Unavailable(s, m)
+                        }
+                        (false, _) => WriteResult::Aborted,
+                        (true, Some(p)) => p,
+                        (true, None) => {
+                            let f = c.file.expect("file present without a problem");
+                            let (rel, mtime) = &self.entries[c.idx];
+                            self.finish(f, &c.temp, &self.root.join(rel), *mtime)
+                        }
+                    };
+                    if !matches!(result, WriteResult::Done(_)) && c.created {
+                        // Only ever remove a temp file this writer created.
+                        let _ = std::fs::remove_file(&c.temp);
                     }
-                };
-                if !matches!(result, WriteResult::Done(_)) && created {
-                    // Only remove a temp file this writer created.
-                    let _ = std::fs::remove_file(&c.temp);
+                    let _ = self.out.send((c.idx, self.d, result));
                 }
-                let _ = out.send((c.idx, d, result));
             }
         }
     }
-}
 
-fn finish(
-    w: DestWriter,
-    temp: &Path,
-    final_path: &Path,
-    mtime: SystemTime,
-) -> Result<SyncMethod, String> {
-    // mtime is set before the flush so it is part of what gets flushed.
-    // Some filesystems can't store it exactly (FAT: 2 s); never used for
-    // verification (plan §5.3).
-    let _ = w.file().set_modified(mtime);
-    let method = w.finish().map_err(|e| format!("flush failed: {e}"))?;
-    wrangle_io::rename_noreplace(temp, final_path)
-        .map_err(|e| format!("cannot rename into place {}: {e}", final_path.display()))?;
-    Ok(method)
+    fn begin(&self, idx: usize) -> Current {
+        let temp = temp_name(&self.root.join(&self.entries[idx].0));
+        let mut c = Current {
+            idx,
+            file: None,
+            temp,
+            created: false,
+            problem: None,
+        };
+        if self.unavailable[self.d].load(Ordering::SeqCst) {
+            c.problem = Some(WriteResult::Aborted);
+            return c;
+        }
+        match self.io.create_new(&c.temp) {
+            Ok(f) => {
+                c.file = Some(f);
+                c.created = true;
+            }
+            Err(e) => {
+                let what = format!("cannot create {}", c.temp.display());
+                c.problem = Some(self.classify(&what, e));
+            }
+        }
+        c
+    }
+
+    fn finish(
+        &self,
+        mut f: Box<dyn WriteFile>,
+        temp: &Path,
+        final_path: &Path,
+        mtime: SystemTime,
+    ) -> WriteResult {
+        // mtime is set before the flush so it is part of what gets flushed.
+        // Some filesystems can't store it exactly (FAT: 2 s); never used for
+        // verification (plan §5.3).
+        let _ = f.set_modified(mtime);
+        let method = match f.finish() {
+            Ok(m) => m,
+            Err(e) => return self.classify("flush failed", e),
+        };
+        match self.io.rename_noreplace(temp, final_path) {
+            Ok(()) => WriteResult::Done(method),
+            Err(e) => {
+                let what = format!("cannot rename into place {}", final_path.display());
+                self.classify(&what, e)
+            }
+        }
+    }
 }

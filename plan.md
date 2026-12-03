@@ -48,7 +48,7 @@ Legend: **M** = MVP (CLI, usable on set), **1** = v1.0 (GUI, feature parity), **
 |---|---|
 | ASC MHL v1.0: new generation per destination, chain file, nested histories (placement and ignore list: §3.8) | M |
 | Verify an existing ASC MHL history on the source before copying, then append a generation | M |
-| Legacy MHL (v1.1 `.mhl`) export for older post pipelines | 1 |
+| Legacy MHL (v1.1 `.mhl`) export: still the most widely used format in post, so it ships with the MVP | M |
 | `wrangle verify <drive>`: re-check a drive against its MHL months later | M |
 | Drive-to-drive / shuttle → NAS copies that extend the same history | M |
 | Byte-for-byte interoperability with the Python `ascmhl` reference tool | M (test gate) |
@@ -200,7 +200,7 @@ Every mode compares hashes. "Uncached" means the read bypasses the OS page cache
 
 - **Auto-switch rules** (Hedge-style): a regex on the source volume label/path picks the mode. Camera-card patterns → `source+dest`; shuttle drives → `dest`.
 - **Duplicates already at a destination** (§1.1, §5.1) are never trusted on size/mtime/name. A skipped file counts as verified only after an uncached re-hash of the destination file equals `H_src` (the source is still read and hashed as normal). Until then it is `pending`, and it never counts toward SAFE TO FORMAT.
-- **Existing hashes:** if the source has an ASC MHL history, also compare `H_src` with the recorded hash. A mismatch means the source changed since the last generation: **stop and flag**.
+- **Existing hashes ("MHL awareness", hero checksum):** if the source has an ASC MHL (or legacy MHL) history, compare `H_src` with **every** hash recorded for that file in every generation, not only the latest, and treat the **original** (first) hash as the hero checksum. If the history only has another algorithm (e.g. MD5), compute that algorithm too in the same pass. Also compare size and last-modification date with the history, so a different file with the same name is caught. Any mismatch means the source is not the original: **stop and flag**.
 - **Mismatch handling:**
   - Destination mismatch → delete that dest file, re-copy from the source once, re-verify. A second failure marks *that file on that destination* FAILED and the job continues.
   - Source mismatch (`H_src2 ≠ H_src`) → retry the source read up to 3×. If the reads keep disagreeing: FAILED with "source read is unstable — swap reader/cable/port and re-run". Never pick a "winning" read.
@@ -265,6 +265,8 @@ Otherwise the UI shows **NOT SAFE** with the exact reason. Optional: a "sign-off
 
 - **Placement:** each offloaded source gets its own history. The `ascmhl/` folder sits at the root of the **copied card folder** on each destination (e.g. `RAID_01/Day03/A001/ascmhl/`), not at the drive root. If a parent folder (e.g. `Day03/`) already has a history, the card's history is registered as a **nested history** in the parent's next generation, per the spec.
 - **Ignore list:** every OS-junk pattern Wrangle skips (§5.2) is written into the generation's ignore patterns (`<ignore><pattern>`), together with `ascmhl`'s own defaults. Without this, `ascmhl verify` reports the skipped files as new/missing and the §8.5 interop gate fails.
+- **Source verification in the MHL:** Wrangle never writes to a card, so it can't create the spec's `in-place` generation on the source (and that would need a full extra read before copying, which is impractical). Instead each destination gets a `transfer` generation whose hashes are the copy-stream hash `H_src`, confirmed by the independent second source read in `source+dest`. The generation's creator comment records the verification mode, so downstream tools and people can see that source verification happened.
+- **Scale:** ASC MHL is XML. The writer streams it (no in-memory DOM), and the reader parses it in a streaming way. Tested with 100,000+ files (frame-based and stills workflows).
 - **Process info:** each generation records the creator tool (`Wrangle <version>`), host, the hash algorithms, and the process type (`in-place` / `transfer`), so the chain of custody in §3.5 is readable by any ASC MHL tool.
 
 ---
@@ -459,10 +461,10 @@ wrangle bench --src … --dest …                 # reproducible speed test
 | Phase | Content | Exit criterion |
 |---|---|---|
 | **0 — Spike** (1–2 weeks) | Rust CLI: 1 source → 2 dests, xxh64, uncached readback, full fsync, temp + rename. macOS + Linux. First benchmark. | Cache-bypass test (§8.3) passes. Speed within a reasonable range of the drives' raw speed. |
-| **1 — MVP CLI** | Journal/resume, all hash algos, three verification modes, preflight (§5.1), source edge cases, ASC MHL write/verify, TXT/CSV/JSON reports, safe-to-format logic, catalogue DB, `bench`. | Fault-injection suite + ascmhl interop green. Used on a real (low-risk) shoot **alongside** Hedge/ShotPut, results compared. |
+| **1 — MVP CLI** | Journal/resume, all hash algos, three verification modes, preflight (§5.1), source edge cases, ASC MHL write/verify, legacy MHL 1.1 export, TXT/CSV/JSON reports, safe-to-format logic, catalogue DB, `bench`. | Fault-injection suite + ascmhl interop green. Used on a real (low-risk) shoot **alongside** Hedge/ShotPut, results compared. |
 | **1b — API freeze** | Daemon API (§2.2) complete and frozen, JSON Schema + generated Swift types, CLI fully moved onto the API. | CLI does everything through the daemon. Schema drift check green in CI. |
 | **2 — v1 macOS app** | SwiftUI app + menu bar extra + Finder extension, presets/tokens/preview, auto-start on mount, PDF/HTML reports with thumbnails + metadata, notifications, hooks, cascading. Windows CLI support. | Manual hardware checklist passes (macOS app; CLI on Windows + Linux). Two DITs other than us use it on paid jobs. |
-| **3 — Pro** | Legacy MHL export, right-click integration, plugin interface (vendor SDKs), NAS agent, mid-file resume with chunk hashes, LTO/LTFS, team catalogue sharing. | Driven by community demand. |
+| **3 — Pro** | Right-click integration, plugin interface (vendor SDKs), NAS agent, mid-file resume with chunk hashes, LTO/LTFS, team catalogue sharing. | Driven by community demand. |
 
 **Who / how:** the core engine and platform I/O (Rust) is the hard part and should come first. The SwiftUI app can start in parallel once the daemon API is frozen (Phase 1b). Until then, UI work uses a mock daemon that replays recorded event streams. Build it in Claude Code, repo public from day one, issues labelled `data-integrity` treated as blocking.
 
@@ -483,5 +485,6 @@ wrangle bench --src … --dest …                 # reproducible speed test
 - Hedge OffShoot product page and blog (source verification, verification modes, ASC MHL, cascading): hedge.co/products/offshoot, hedge.co/blog/offshoot-24-3, hedge.co/blog/it-s-all-about-the-source, hedge.co/blog/asc-mhl
 - ShotPut Pro: imagineproducts.com/product/shotput-pro; Newsshooter on v2022 (tokens, PDF options, job views) and 2024.1 (duplicate detection, extension filters); ShotPut changelog (MHL output, errors at top of PDF, multi-email notifications, drive names, duplicate-offload guard)
 - OWC Copy That (MHL/PDF/TXT/CSV reports, published benchmark method)
+- Hedge, "MHLs — the Good, the Bad, and the Better" (2023-10-03): MHL awareness / hero checksum, ASC MHL has no notion of source verification, XML scalability, S3 multipart checksums (out of scope: cloud goes through an rclone hook)
 - ASC MHL: ASCMHL Specification v1.0 (theasc.com), `ascmhl` on PyPI (MIT; hash formats xxh64/xxh3-64/xxh128, MD5, SHA-1, SHA-256, C4)
 - Existing open-source attempts: thejoltjoker/offload, TuxDigital forum thread (no open-source offload manager found)

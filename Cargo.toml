@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.0.1"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.83"
 repository = "https://github.com/joennespreuwers/wrangle"
 license = "MPL-2.0"
 homepage = "https://github.com/joennespreuwers/wrangle"

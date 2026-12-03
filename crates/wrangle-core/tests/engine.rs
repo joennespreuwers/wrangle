@@ -8,7 +8,9 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use wrangle_core::{DestStatus, Event, JobSpec, Outcome, PreflightError, Stage, VerifyMode};
+use wrangle_core::{
+    DestStatus, Event, JobError, JobSpec, Outcome, PreflightError, Stage, VerifyMode,
+};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -264,14 +266,14 @@ fn preflight_refusals_write_nothing() {
     let s = JobSpec::new(&f.src, vec![inside]);
     assert!(matches!(
         wrangle_core::run(&s, &mut |_| {}),
-        Err(PreflightError::Nested { .. })
+        Err(JobError::Preflight(PreflightError::Nested { .. }))
     ));
 
     // Missing destination.
     let s = JobSpec::new(&f.src, vec![f.d1.clone(), f.d1.join("nope")]);
     assert!(matches!(
         wrangle_core::run(&s, &mut |_| {}),
-        Err(PreflightError::DestinationMissing(_))
+        Err(JobError::Preflight(PreflightError::DestinationMissing(_)))
     ));
     assert!(
         !f.d1.join("A001").exists(),
@@ -282,7 +284,7 @@ fn preflight_refusals_write_nothing() {
     let s = JobSpec::new(&f.src, vec![f.d1.clone(), f.d1.clone()]);
     assert!(matches!(
         wrangle_core::run(&s, &mut |_| {}),
-        Err(PreflightError::DuplicateDestination(_))
+        Err(JobError::Preflight(PreflightError::DuplicateDestination(_)))
     ));
 
     // Target already exists: never merge or overwrite.
@@ -291,7 +293,7 @@ fn preflight_refusals_write_nothing() {
     let s = JobSpec::new(&f.src, vec![f.d1.clone(), f.d2.clone()]);
     assert!(matches!(
         wrangle_core::run(&s, &mut |_| {}),
-        Err(PreflightError::TargetExists(_))
+        Err(JobError::Preflight(PreflightError::TargetExists(_)))
     ));
     assert_eq!(fs::read(f.d2.join("A001/keep.txt")).unwrap(), b"precious");
     assert!(!f.d1.join("A001").exists());

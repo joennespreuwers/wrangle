@@ -37,6 +37,31 @@ pub struct Scan {
     pub symlinks: Vec<PathBuf>,
 }
 
+/// The card fingerprint (plan §3.1): a hash of the sorted
+/// `(relative path bytes, size, mtime)` list. Two scans with the same
+/// fingerprint describe the same card contents. A reused card label with
+/// different content gets a different fingerprint (plan §5.5).
+pub fn fingerprint(files: &[ScanEntry]) -> String {
+    let mut h = wrangle_hash::HashAlgo::Xxh64.hasher();
+    for f in files {
+        let p = crate::journal::path_to_bytes(&f.rel);
+        h.update(&(p.len() as u64).to_le_bytes());
+        h.update(&p);
+        h.update(&f.size.to_le_bytes());
+        let (s, n) = match f.mtime.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => (
+                -(e.duration().as_secs() as i64),
+                e.duration().subsec_nanos(),
+            ),
+        };
+        h.update(&s.to_le_bytes());
+        h.update(&n.to_le_bytes());
+    }
+    h.update(&(files.len() as u64).to_le_bytes());
+    h.finish().hex()
+}
+
 pub(crate) fn is_ignored(name: &std::ffi::OsStr, patterns: &[String]) -> bool {
     let name = name.to_string_lossy();
     patterns.iter().any(|p| match p.strip_suffix('*') {
