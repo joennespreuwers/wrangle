@@ -9,6 +9,10 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+    #[error("write failed: {0}")]
+    Write(#[source] std::io::Error),
+    #[error("generation {0} was started on a history that has since changed")]
+    StaleGeneration(u32),
     #[error("malformed MHL XML: {0}")]
     Parse(String),
     #[error("invalid relative path {0:?}")]

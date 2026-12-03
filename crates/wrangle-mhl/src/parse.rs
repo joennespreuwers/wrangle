@@ -11,8 +11,9 @@ use crate::model::{
 };
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
+use std::io::BufRead;
 
-fn perr(e: impl std::fmt::Display) -> Error {
+pub(crate) fn perr(e: impl std::fmt::Display) -> Error {
     Error::Parse(e.to_string())
 }
 
@@ -32,7 +33,7 @@ fn attrs(e: &BytesStart<'_>) -> Result<Vec<(String, String)>> {
     Ok(v)
 }
 
-fn attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+pub(crate) fn attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
     attrs
         .iter()
         .find(|(k, _)| k == key)
@@ -44,38 +45,41 @@ fn opt_ts(attrs: &[(String, String)], key: &str) -> Result<Option<Timestamp>> {
 }
 
 /// A tiny event pump: yields (start|end, local name, attributes, text).
-enum Ev {
+pub(crate) enum Ev {
     Start(String, Vec<(String, String)>),
     /// End of an element, with the text collected directly inside it.
     End(String, String),
 }
 
-struct Pump<'a> {
-    reader: Reader<&'a [u8]>,
+pub(crate) struct Pump<R> {
+    reader: Reader<R>,
+    buf: Vec<u8>,
     text: String,
     pending_end: Option<String>,
     depth: usize,
 }
 
-impl<'a> Pump<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        let mut reader = Reader::from_reader(data);
+impl<R: BufRead> Pump<R> {
+    pub(crate) fn new(input: R) -> Self {
+        let mut reader = Reader::from_reader(input);
         reader.config_mut().trim_text(false);
         Pump {
             reader,
+            buf: Vec::new(),
             text: String::new(),
             pending_end: None,
             depth: 0,
         }
     }
 
-    fn next(&mut self) -> Result<Option<Ev>> {
+    pub(crate) fn next(&mut self) -> Result<Option<Ev>> {
         if let Some(name) = self.pending_end.take() {
             self.depth = self.depth.saturating_sub(1);
             return Ok(Some(Ev::End(name, String::new())));
         }
         loop {
-            match self.reader.read_event().map_err(perr)? {
+            self.buf.clear();
+            match self.reader.read_event_into(&mut self.buf).map_err(perr)? {
                 Event::Start(e) => {
                     self.text.clear();
                     self.depth += 1;
@@ -128,7 +132,12 @@ struct CreatorBuilder {
 
 /// Parses the bytes of one `.mhl` file.
 pub fn parse_hashlist(data: &[u8]) -> Result<HashList> {
-    let mut p = Pump::new(data);
+    parse_hashlist_from(data)
+}
+
+/// Parses an `.mhl` file from a stream, without loading it whole.
+pub fn parse_hashlist_from<R: BufRead>(input: R) -> Result<HashList> {
+    let mut p = Pump::new(input);
     let mut stack: Vec<String> = Vec::new();
     // Attributes of the open elements, parallel to `stack`.
     let mut attr_stack: Vec<Vec<(String, String)>> = Vec::new();

@@ -5,7 +5,7 @@ use crate::error::{io_err, Error, Result};
 use crate::history::{hash_eq, ChainIssue, History, ASCMHL_FOLDER};
 use crate::ignore::IgnoreSpec;
 use crate::model::{local_path, HashAction};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -191,18 +191,7 @@ impl Ctx<'_, '_> {
         self.walk(&history, &ignore, &root, "", prefix, &mut seen)?;
 
         // Missing: recorded files (following renames) not seen and not ignored.
-        let mut recorded: BTreeSet<&str> = BTreeSet::new();
-        for g in history.generations() {
-            for m in &g.hash_list.hashes {
-                if m.is_directory {
-                    continue;
-                }
-                if let Some(prev) = &m.previous_path {
-                    recorded.remove(prev.as_str());
-                }
-                recorded.insert(&m.path);
-            }
-        }
+        let recorded = history.recorded_paths();
         for path in recorded {
             if !seen.contains(path) && !ignore.is_ignored(path, false) {
                 self.report.missing.push(join(prefix, path));

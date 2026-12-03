@@ -106,4 +106,37 @@ sed 's/<hostname>/<hostname>x/' "$GEN" > "$WORK/tampered.mhl"
 cp "$WORK/tampered.mhl" "$GEN"
 must_fail "$WRANGLE" verify "$B"
 
+# ---------------------------------------------------------------- (c)
+step "(c) legacy MHL 1.1 export validates against MediaHashList_v1_1.xsd"
+if [ -n "$XSD_DIR" ] && [ -f "$XSD_DIR/MediaHashList_v1_1.xsd" ]; then
+  C="$WORK/c/A001"
+  mkdir -p "$C/Clips"
+  printf 'one' > "$C/Clips/C001.mov"
+  printf 'two' > "$C/Clips/C002 é.mov"
+  "$WRANGLE" create "$C" --hash xxh64 --hash md5 --transfer --ignore 'A001_????-??-??_??????.mhl'
+  LEGACY=$("$WRANGLE" legacy "$C")
+  # The legacy file sits in the card folder; the generation ignores it.
+  ascmhl-debug verify "$C"
+  "$WRANGLE" verify "$C"
+  python - "$XSD_DIR/MediaHashList_v1_1.xsd" "$LEGACY" <<'PY'
+import sys
+from lxml import etree
+XS = "{http://www.w3.org/2001/XMLSchema}"
+xsd = etree.parse(sys.argv[1])
+# Drop the optional xmldsig <Signature> (a remote import lxml will not fetch;
+# Wrangle never writes signatures).
+for el in list(xsd.iter(XS + "import", XS + "element")):
+    if el.tag == XS + "import" or el.get("ref", "").endswith(":Signature"):
+        el.getparent().remove(el)
+schema = etree.XMLSchema(xsd)
+doc = etree.parse(sys.argv[2])
+if not schema.validate(doc):
+    print(schema.error_log)
+    sys.exit(1)
+print("validated:", sys.argv[2])
+PY
+else
+  echo "skipped (no MHL 1.1 XSD)"
+fi
+
 printf '\nAll ASC MHL interop checks passed.\n'

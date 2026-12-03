@@ -1,7 +1,8 @@
 name: MHL interop
 
 # Plan §8.5: Wrangle-written ASC MHL histories must pass the Python reference
-# tool (`ascmhl`), and Wrangle must verify histories `ascmhl` wrote.
+# tool (`ascmhl`), and Wrangle must verify histories `ascmhl` wrote. Legacy
+# MHL 1.1 exports are checked against the mediahashlist.org schema.
 
 on:
   push:
@@ -44,8 +45,11 @@ jobs:
           for f in ASCMHL.xsd ASCMHLDirectory.xsd ASCMHLDirectory__combined.xsd; do
             curl -sSfL -o "$RUNNER_TEMP/xsd/$f" "https://raw.githubusercontent.com/ascmitc/mhl/master/xsd/$f"
           done
+          curl -sSfL -o "$RUNNER_TEMP/xsd/MediaHashList_v1_1.xsd" "https://mediahashlist.org/download/MediaHashList_v1_1.xsd"
       - name: Unit and integration tests
         run: cargo test -p wrangle-mhl
+      - name: Scale (100,000 files written, sealed and verified)
+        run: cargo test -p wrangle-mhl --release --test lookup_legacy -- --ignored --nocapture scale_100k_files
       - name: Build interop driver
         run: cargo build -p wrangle-mhl --example mhl_interop
       - name: Interop checks against ascmhl

@@ -59,6 +59,22 @@ pub(crate) fn filename_timestamp(ts: &Timestamp) -> String {
         .to_string()
 }
 
+pub(crate) fn filename_timestamp_legacy(ts: &Timestamp) -> String {
+    ts.with_timezone(&Utc).format("%Y-%m-%d_%H%M%S").to_string()
+}
+
+/// Checks an already `/`-separated relative path.
+pub(crate) fn mhl_path_check(path: &str) -> Result<()> {
+    let bad = path.is_empty()
+        || path.starts_with('/')
+        || path.split('/').any(|c| c.is_empty() || c == "..");
+    if bad {
+        Err(Error::InvalidPath(path.to_string()))
+    } else {
+        Ok(())
+    }
+}
+
 /// Turns a relative path into the `/`-separated form used inside MHL files.
 ///
 /// On Windows both `\` and `/` separate components. Absolute paths, `..`
@@ -285,6 +301,12 @@ impl CreatorInfo {
             location: None,
             comment: None,
         }
+    }
+
+    /// Sets the free-text `<comment>`, e.g. the verification mode used.
+    pub fn with_comment(mut self, comment: impl Into<String>) -> Self {
+        self.comment = Some(comment.into());
+        self
     }
 }
 

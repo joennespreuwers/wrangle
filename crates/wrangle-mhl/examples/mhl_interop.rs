@@ -3,7 +3,10 @@
 //! ```text
 //! mhl_interop create <root> [--hash xxh64] [--hash md5] [--transfer] [--ignore PATTERN]...
 //! mhl_interop verify <root>
+//! mhl_interop legacy <root>
 //! ```
+//!
+//! `legacy` writes an MHL 1.1 file into `root` from the latest generation.
 //!
 //! `create` hashes every non-ignored file under `root` (nested histories are
 //! referenced, not re-hashed) and writes a new generation. `verify` checks
@@ -19,6 +22,7 @@ use wrangle_mhl::{verify, ProcessType, VerifyOptions};
 fn usage() -> ExitCode {
     eprintln!("usage: mhl_interop create <root> [--hash F]... [--transfer] [--ignore P]...");
     eprintln!("       mhl_interop verify <root>");
+    eprintln!("       mhl_interop legacy <root>");
     ExitCode::from(2)
 }
 
@@ -76,6 +80,30 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        "legacy" => {
+            let result = wrangle_mhl::History::open(&root).and_then(|h| {
+                let latest = h
+                    .latest()
+                    .ok_or_else(|| wrangle_mhl::Error::NoHistory(root.clone()))?;
+                let start = latest.hash_list.creator_info.creation_date;
+                let creator = wrangle_mhl::legacy::LegacyCreatorInfo::wrangle(
+                    env!("CARGO_PKG_VERSION"),
+                    start,
+                    wrangle_mhl::now(),
+                );
+                wrangle_mhl::legacy::write_legacy_file(&root, &creator, &latest.hash_list.hashes)
+            });
+            match result {
+                Ok(path) => {
+                    println!("{}", path.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => usage(),
     }
 }

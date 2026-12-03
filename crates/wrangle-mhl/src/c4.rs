@@ -32,6 +32,46 @@ pub fn c4_of_file(path: &Path) -> io::Result<String> {
     Ok(encode(&hasher.finalize()))
 }
 
+/// Passes bytes through to `inner` while computing their C4 ID. Works as a
+/// reader tee or a writer tee.
+pub(crate) struct C4Tee<T> {
+    pub(crate) inner: T,
+    hasher: Sha512,
+}
+
+impl<T> C4Tee<T> {
+    pub(crate) fn new(inner: T) -> Self {
+        C4Tee {
+            inner,
+            hasher: Sha512::new(),
+        }
+    }
+
+    pub(crate) fn c4(&self) -> String {
+        encode(&self.hasher.clone().finalize())
+    }
+}
+
+impl<R: Read> Read for C4Tee<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+impl<W: io::Write> io::Write for C4Tee<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Base58-encodes a 64-byte digest as a C4 ID.
 fn encode(digest: &[u8]) -> String {
     // Big-endian big integer, repeatedly divided by 58.
