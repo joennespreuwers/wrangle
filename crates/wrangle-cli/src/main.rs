@@ -8,10 +8,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 use wrangle_core::journal::Journal;
 use wrangle_core::{
-    DestStatus, DestinationState, Event, JobError, JobReport, JobSpec, Outcome, RunOptions, Stage,
-    VerifyMode, Warning,
+    DestStatus, DestinationState, Event, JobError, JobReport, Outcome, RunOptions, Stage,
+    VerifyMode,
 };
-use wrangle_hash::HashAlgo;
+use wrangle_report::Format;
+
+mod bench;
+mod find;
+mod offload;
 
 #[derive(Parser)]
 #[command(
@@ -38,32 +42,20 @@ struct Cli {
 enum Cmd {
     /// Copy a card (or any folder) to one or more destinations and verify.
     ///
-    /// The source is copied into `<dest>/<source folder name>/` on every
-    /// destination. Press Ctrl-C once to pause (resumable), twice to quit.
-    Offload {
-        /// The card or folder to offload, e.g. /Volumes/A001.
-        source: PathBuf,
-        /// A destination parent folder. Repeat for more copies.
-        #[arg(short, long = "dest", required = true)]
-        dest: Vec<PathBuf>,
-        /// Verification: source+dest (default), dest, or inline (no readback).
-        #[arg(short, long, default_value = "source+dest")]
-        mode: VerifyMode,
-        /// Checksum algorithms, comma-separated: xxh64, xxh3, xxh128, md5,
-        /// sha1, sha256, c4. The first is used for verification; all go
-        /// into the MHL.
-        #[arg(long = "hash", default_value = "xxh64", value_delimiter = ',')]
-        hash: Vec<HashAlgo>,
-        /// Verified copies on separate physical drives needed for SAFE TO FORMAT.
-        #[arg(long, default_value_t = 2)]
-        copies: usize,
-        /// Also write a legacy MHL 1.1 file next to the ASC MHL history.
-        #[arg(long)]
-        legacy_mhl: bool,
-        /// I/O buffer size in MiB.
-        #[arg(long, default_value_t = 8)]
-        chunk_mib: usize,
+    /// The source is copied into `<dest>/<path>/<source folder name>/` on
+    /// every destination, where `<path>` comes from `--path` (tokens) or the
+    /// preset. Press Ctrl-C once to pause (resumable), twice to quit.
+    Offload(offload::OffloadArgs),
+    /// Search every job ever run for a clip: which drives hold it, verified
+    /// or not. Substring match, or a pattern with * and ?.
+    Find {
+        query: String,
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
     },
+    /// Reproducible speed test: offload a source (or generated test data)
+    /// to each destination with the real engine, report MB/s, clean up.
+    Bench(bench::BenchArgs),
     /// Continue a paused, interrupted or partial job.
     Resume {
         /// The job id printed by `offload` (see `wrangle status`).
@@ -88,6 +80,11 @@ fn main() -> ExitCode {
         .journal
         .clone()
         .unwrap_or_else(wrangle_core::journal::default_path);
+    // Reports library: next to the journal.
+    let library = journal_path
+        .parent()
+        .map(|p| p.join("reports"))
+        .unwrap_or_else(|| PathBuf::from("reports"));
     let mut journal = match Journal::open(&journal_path) {
         Ok(j) => j,
         Err(e) => {
@@ -97,28 +94,12 @@ fn main() -> ExitCode {
     };
 
     match cli.cmd {
-        Cmd::Offload {
-            source,
-            dest,
-            mode,
-            hash,
-            copies,
-            legacy_mhl,
-            chunk_mib,
-        } => {
-            let mut spec = JobSpec::new(source, dest);
-            spec.mode = mode;
-            spec.algos = hash;
-            spec.min_copies = copies.max(1);
-            spec.legacy_mhl = legacy_mhl;
-            spec.chunk_size = chunk_mib.clamp(1, 256) << 20;
-            run(cli.json, |opts, on_event| {
-                wrangle_core::start(&spec, &mut journal, opts, on_event)
-            })
-        }
-        Cmd::Resume { job_id } => run(cli.json, |opts, on_event| {
+        Cmd::Offload(args) => offload::offload(args, &mut journal, &library, cli.json),
+        Cmd::Resume { job_id } => run(cli.json, &Format::ALL, Some(&library), |opts, on_event| {
             wrangle_core::resume(&job_id, &mut journal, opts, on_event)
         }),
+        Cmd::Find { query, limit } => find::find(&journal, &query, limit, cli.json),
+        Cmd::Bench(args) => bench::bench(args, cli.json),
         Cmd::Status { limit } => status(&journal, limit, cli.json),
         Cmd::Verify { path } => verify(&path, cli.json),
     }
@@ -180,57 +161,6 @@ fn verify(path: &std::path::Path, json: bool) -> ExitCode {
     ExitCode::from(if report.is_ok() { 0 } else { 3 })
 }
 
-fn describe(w: &Warning) -> String {
-    let list = |v: &[PathBuf]| {
-        v.iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    match w {
-        Warning::SameDevice { destinations } => format!(
-            "these destinations are on ONE physical drive and count as one copy: {}",
-            list(destinations)
-        ),
-        Warning::DestinationOnSourceDevice { destination } => format!(
-            "{} is on the same physical device as the source: it is not a backup",
-            destination.display()
-        ),
-        Warning::UnknownDevice { path, reason } => format!(
-            "cannot identify the physical drive of {} ({reason}); it counts as the same drive as \
-             any other unknown one",
-            path.display()
-        ),
-        Warning::SymlinksSkipped { count } => {
-            format!("{count} symlink(s) on the source are not followed or copied")
-        }
-        Warning::ZeroByteFiles { count } => {
-            format!("{count} zero-byte file(s) on the source: often a camera fault, check them")
-        }
-        Warning::SourceHistory {
-            folders,
-            added_algos,
-        } => {
-            let mut s = format!(
-                "the source has MHL history ({}): every file is checked against every recorded hash",
-                folders.join(", ")
-            );
-            if !added_algos.is_empty() {
-                s.push_str(&format!("; also computing {}", added_algos.join(", ")));
-            }
-            s
-        }
-        Warning::MissingFromHistory { count, examples } => format!(
-            "{count} file(s) in the source's MHL history are not on the source: {}",
-            examples.join(", ")
-        ),
-        Warning::MhlNotWritten {
-            destination,
-            reason,
-        } => format!("no MHL written on destination {destination}: {reason}"),
-    }
-}
-
 fn status(journal: &Journal, limit: usize, json: bool) -> ExitCode {
     let jobs = match journal.list_jobs(limit) {
         Ok(j) => j,
@@ -253,7 +183,7 @@ fn status(journal: &Journal, limit: usize, json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn human(bytes: f64) -> String {
+pub(crate) fn human(bytes: f64) -> String {
     const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = bytes;
     let mut i = 0;
@@ -266,8 +196,10 @@ fn human(bytes: f64) -> String {
 
 static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
 
-fn run(
+pub(crate) fn run(
     json: bool,
+    formats: &[Format],
+    library: Option<&std::path::Path>,
     job: impl FnOnce(&RunOptions, &mut dyn FnMut(&Event)) -> Result<JobReport, JobError>,
 ) -> ExitCode {
     let opts = RunOptions::default();
@@ -315,7 +247,7 @@ fn run(
                 );
             }
             Event::Warning { warning } => {
-                let _ = writeln!(err, "{clear}  WARNING: {}", describe(warning));
+                let _ = writeln!(err, "{clear}  WARNING: {}", warning);
             }
             Event::Progress {
                 stage,
@@ -396,6 +328,12 @@ fn run(
         }
     };
 
+    // Reports never fail the offload (plan §5.6); problems are shown.
+    let written = if formats.is_empty() {
+        Vec::new()
+    } else {
+        wrangle_report::write_all(&report, formats, library, &wrangle_report::Meta::current())
+    };
     if json {
         println!(
             "{}",
@@ -404,10 +342,30 @@ fn run(
     } else {
         print_summary(&report);
     }
+    print_reports(&written, json);
     ExitCode::from(report.outcome.exit_code() as u8)
 }
 
-fn print_summary(report: &JobReport) {
+fn print_reports(written: &[wrangle_report::Written], json: bool) {
+    let ok: Vec<_> = written.iter().filter(|w| w.error.is_none()).collect();
+    let mut dirs: Vec<&std::path::Path> = ok.iter().filter_map(|w| w.path.parent()).collect();
+    dirs.dedup();
+    if !json && !dirs.is_empty() {
+        println!("\nreports:");
+        for d in dirs {
+            println!("  {}", d.display());
+        }
+    }
+    for w in written.iter().filter(|w| w.error.is_some()) {
+        eprintln!(
+            "  report not written: {}: {}",
+            w.path.display(),
+            w.error.as_deref().unwrap_or("")
+        );
+    }
+}
+
+pub(crate) fn print_summary(report: &JobReport) {
     let mut out = std::io::stdout();
     let secs = |d: std::time::Duration| d.as_secs_f64().max(0.001);
     let _ = writeln!(out);

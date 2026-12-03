@@ -14,13 +14,14 @@ pub mod io;
 pub mod journal;
 mod mhl;
 pub mod names;
+pub mod naming;
 mod preflight;
 mod safe;
 mod scan;
 mod verify;
 mod verify_folder;
 
-pub use engine::{resume, start};
+pub use engine::{preview, resume, start, Preview};
 pub use preflight::{PreflightError, Warning};
 pub use safe::SafeToFormat;
 pub use scan::{ScanEntry, DEFAULT_IGNORE};
@@ -84,6 +85,13 @@ pub struct JobSpec {
     pub min_copies: usize,
     /// Also write a legacy MHL 1.1 file on each destination.
     pub legacy_mhl: bool,
+    /// Folders created between each destination and the card folder, e.g.
+    /// `Feature/20261203_Day03/A` from tokens (plan §4). Relative, plain
+    /// names only. The card's own structure below it is never changed.
+    pub subfolder: PathBuf,
+    /// Token values used for naming (production, camera, reel, …), kept for
+    /// reports.
+    pub tokens: std::collections::BTreeMap<String, String>,
     /// File/dir names skipped as OS junk. Matched on the final path component;
     /// a trailing `*` is a prefix match.
     pub ignore: Vec<String>,
@@ -102,6 +110,8 @@ impl JobSpec {
             algos: vec![HashAlgo::Xxh64],
             min_copies: 2,
             legacy_mhl: false,
+            subfolder: PathBuf::new(),
+            tokens: Default::default(),
             ignore: DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect(),
             chunk_size: 8 << 20,
             buffers: 16,
@@ -348,6 +358,11 @@ pub struct JobReport {
     /// MHL histories found on the source (relative folders); every file in
     /// them was checked against all recorded hashes.
     pub source_histories: Vec<String>,
+    /// When the job was created and when this run ended (Unix seconds).
+    pub created_unix: i64,
+    pub finished_unix: i64,
+    /// Token values the job was named with.
+    pub tokens: std::collections::BTreeMap<String, String>,
     /// Why the job is paused or cancelled, if it is.
     pub reason: Option<String>,
     pub total_bytes: u64,

@@ -19,8 +19,12 @@ path = "src/main.rs"
 wrangle-core.workspace = true
 wrangle-hash.workspace = true
 wrangle-io.workspace = true
+wrangle-report.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ctrlc = "3"
+
+[dev-dependencies]
+tempfile.workspace = true

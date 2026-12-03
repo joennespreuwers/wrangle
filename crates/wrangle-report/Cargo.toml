@@ -1,0 +1,23 @@
+[package]
+name = "wrangle-report"
+description = "TXT, CSV and JSON offload reports for Wrangle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+homepage.workspace = true
+keywords = ["dit", "offload", "report", "checksum", "media"]
+
+[dependencies]
+wrangle-core.workspace = true
+wrangle-hash.workspace = true
+wrangle-io.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+gethostname = "0.5"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true

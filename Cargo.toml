@@ -15,6 +15,7 @@ wrangle-io = { path = "crates/wrangle-io", version = "0.0.1" }
 wrangle-hash = { path = "crates/wrangle-hash", version = "0.0.1" }
 wrangle-core = { path = "crates/wrangle-core", version = "0.0.1" }
 wrangle-mhl = { path = "crates/wrangle-mhl", version = "0.0.1" }
+wrangle-report = { path = "crates/wrangle-report", version = "0.0.1" }
 anyhow = "1"
 thiserror = "1"
 libc = "0.2"

@@ -46,6 +46,8 @@ pub enum PreflightError {
         fs: FsFamily,
         files: Vec<PathBuf>,
     },
+    #[error("bad destination subfolder {0:?}: it must be a relative path of plain folder names")]
+    BadSubfolder(PathBuf),
     #[error("the source's MHL history cannot be read: {0}")]
     SourceHistory(String),
     #[error("cannot read destination {path}: {error}")]
@@ -74,6 +76,8 @@ pub enum Warning {
     },
     /// Files listed in the card's MHL history that are not on the card.
     MissingFromHistory { count: usize, examples: Vec<String> },
+    /// A card with exactly these contents was offloaded before.
+    AlreadyOffloaded { jobs: Vec<String> },
     /// An MHL could not be written on a destination.
     MhlNotWritten { destination: usize, reason: String },
     /// Symlinks on the source are not followed or copied.
@@ -83,7 +87,7 @@ pub enum Warning {
 }
 
 pub(crate) struct Plan {
-    /// `<dest>/<source name>` per destination, in input order.
+    /// `<dest>/<subfolder>/<source name>` per destination, in input order.
     pub roots: Vec<PathBuf>,
     pub warnings: Vec<Warning>,
 }
@@ -122,11 +126,33 @@ pub(crate) fn family(fs: &FsType) -> FsFamily {
 }
 
 /// Destination name rules, collisions and file size limits (plan §5.1).
-fn check_names(io: &dyn Io, dc: &Path, root: &Path, scan: &Scan) -> Result<(), PreflightError> {
+fn check_names(
+    io: &dyn Io,
+    dc: &Path,
+    root: &Path,
+    subfolder: &Path,
+    scan: &Scan,
+) -> Result<(), PreflightError> {
     let fs = io
         .filesystem(dc)
         .map(|t| family(&t))
         .unwrap_or(FsFamily::Unknown);
+    let mut issues = Vec::new();
+    for c in subfolder.components() {
+        if let Err(problem) = names::check_name(c.as_os_str(), fs) {
+            issues.push(names::NameIssue {
+                path: PathBuf::from(c.as_os_str()),
+                problem,
+            });
+        }
+    }
+    if !issues.is_empty() {
+        return Err(PreflightError::IllegalNames {
+            dest: dc.to_path_buf(),
+            fs,
+            details: names::describe_name_issues(&issues, fs),
+        });
+    }
     let rels: Vec<PathBuf> = scan
         .files
         .iter()
@@ -179,6 +205,14 @@ pub(crate) fn preflight(
         .ok_or_else(|| PreflightError::SourceHasNoName(source.clone()))?
         .to_owned();
 
+    if spec.subfolder.is_absolute()
+        || spec
+            .subfolder
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(PreflightError::BadSubfolder(spec.subfolder.clone()));
+    }
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut roots = Vec::new();
     let mut by_volume: HashMap<u64, Vec<PathBuf>> = HashMap::new();
@@ -192,7 +226,7 @@ pub(crate) fn preflight(
             return Err(PreflightError::DuplicateDestination(d.clone()));
         }
         seen.push(dc.clone());
-        let root = dc.join(&name);
+        let root = dc.join(&spec.subfolder).join(&name);
         if root.starts_with(&source) || source.starts_with(&dc) {
             return Err(PreflightError::Nested {
                 src: source.clone(),
@@ -202,7 +236,7 @@ pub(crate) fn preflight(
         if root.symlink_metadata().is_ok() {
             return Err(PreflightError::TargetExists(root));
         }
-        check_names(io, &dc, &root, scan)?;
+        check_names(io, &dc, &root, &spec.subfolder, scan)?;
         probe_writable(&dc)?;
         let vol = wrangle_io::volume_id(&dc).map_err(|error| PreflightError::Io {
             path: d.clone(),
@@ -311,4 +345,64 @@ fn probe_writable(dir: &Path) -> Result<(), PreflightError> {
         .and_then(|_| w.finish().map(|_| ()));
     let removed = std::fs::remove_file(&p);
     res.and(removed).map_err(err)
+}
+
+impl std::fmt::Display for Warning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let w = self;
+        let list = |v: &[PathBuf]| {
+            v.iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let s = match w {
+            Warning::SameDevice { destinations } => format!(
+                "these destinations are on ONE physical drive and count as one copy: {}",
+                list(destinations)
+            ),
+            Warning::DestinationOnSourceDevice { destination } => format!(
+                "{} is on the same physical device as the source: it is not a backup",
+                destination.display()
+            ),
+            Warning::UnknownDevice { path, reason } => format!(
+            "cannot identify the physical drive of {} ({reason}); it counts as the same drive as \
+             any other unknown one",
+            path.display()
+        ),
+            Warning::SymlinksSkipped { count } => {
+                format!("{count} symlink(s) on the source are not followed or copied")
+            }
+            Warning::ZeroByteFiles { count } => {
+                format!("{count} zero-byte file(s) on the source: often a camera fault, check them")
+            }
+            Warning::SourceHistory {
+                folders,
+                added_algos,
+            } => {
+                let mut s = format!(
+                "the source has MHL history ({}): every file is checked against every recorded hash",
+                folders.join(", ")
+            );
+                if !added_algos.is_empty() {
+                    s.push_str(&format!("; also computing {}", added_algos.join(", ")));
+                }
+                s
+            }
+            Warning::MissingFromHistory { count, examples } => format!(
+                "{count} file(s) in the source's MHL history are not on the source: {}",
+                examples.join(", ")
+            ),
+            Warning::MhlNotWritten {
+                destination,
+                reason,
+            } => format!("no MHL written on destination {destination}: {reason}"),
+            Warning::AlreadyOffloaded { jobs } => format!(
+            "a card with exactly these contents was already offloaded (job {}): check it is not \
+             a card that should have been formatted",
+            jobs.join(", ")
+        ),
+        };
+        f.write_str(&s)
+    }
 }

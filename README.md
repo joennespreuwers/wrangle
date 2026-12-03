@@ -4,34 +4,63 @@ A free, open-source tool for offloading camera cards: one source copied to
 several drives, with every copy verified against what is really on the media.
 It runs on macOS, Linux and Windows.
 
-> **Status: Phase 0 (early spike). Do not use it as your only offload tool on
-> a paid shoot yet.** It copies and verifies, but it has no crash-safe resume,
-> no ASC MHL and no SAFE TO FORMAT status yet. See [`plan.md`](plan.md) for
-> the roadmap.
+> **Status: Phase 1 in progress (unreleased on `main`; crates.io has the
+> 0.0.1 spike). Do not use it as your only offload tool on a paid shoot yet:
+> run it alongside your current tool.** See [`plan.md`](plan.md) for the
+> roadmap.
 
 ## What it does today
 
 ```bash
 wrangle offload /Volumes/A001 --dest /Volumes/SHUTTLE_1 --dest /Volumes/RAID_01
+wrangle offload /Volumes/A001 --preset feature.toml --date 2026-12-03 --dry-run
+wrangle resume <job-id>          # after a pause, crash or unplugged drive
+wrangle verify /Volumes/RAID_01/Day03/A001   # re-check a drive against its MHL
+wrangle find A003C012            # which drives hold this clip?
+wrangle status                   # recent jobs
+wrangle bench --dest /Volumes/SHUTTLE_1      # reproducible speed test
 ```
 
 - Reads the card **once** and writes every destination in parallel, hashing
-  the stream (xxh64).
+  the stream with one or more algorithms (`--hash xxh64,md5`; also xxh3,
+  xxh128, sha1, sha256, c4).
 - Writes to a temp name, flushes to stable storage (`F_FULLFSYNC` on macOS),
   and only then renames into place with a rename that never overwrites. A
   half-written file never looks complete.
 - Verifies by reading every destination back **uncached** (from the drive,
   not RAM), plus a second independent read of the card (`--mode source+dest`,
-  the default).
+  the default). A bad copy is re-copied once, then reported as a suspect
+  drive, cable or port.
+- **Crash-safe**: every step is recorded in a journal (SQLite) before the
+  next one. Ctrl-C pauses; a yanked card pauses; an unplugged or full
+  destination drops out while the others finish. `wrangle resume` continues
+  without re-copying verified files and refuses a card whose contents changed.
+- Writes an **ASC MHL** generation on every verified destination (and, with
+  `--legacy-mhl`, an MHL 1.1 file). A card that already carries MHL history is
+  checked against **every** hash recorded in it; a mismatch fails the file.
+  Interop is tested against the `ascmhl` reference tool in CI.
+- **SAFE TO FORMAT** only when N copies (`--copies`, default 2) are verified,
+  with MHL, on separate **physical** drives (two folders on one disk, or a
+  copy on the card's own device, don't count), with no failures and an
+  unchanged card. Otherwise **NOT SAFE** with every reason.
 - Refuses before writing anything if a destination is missing, nested in the
-  source, given twice, already holds the folder, isn't writable or is too
-  full.
+  source, given twice, already holds the folder, isn't writable, is too full,
+  can't store a file name (Windows/exFAT rules, case or Unicode collisions)
+  or a file is too big for FAT32. Warns when a card was already offloaded.
+- Folder naming with tokens (`{production}/{date:%Y%m%d}_Day{shootday:02}/{camera}`)
+  and TOML presets; `--dry-run` shows the final paths first. The card's own
+  folder structure is never changed.
+- TXT, CSV and JSON reports in `_reports/` next to the card on every
+  destination and in a local library, problems first.
+- Every job goes into a searchable catalogue (`wrangle find`).
 - Skips OS junk (`.DS_Store`, `._*`, `.Spotlight-V100`, …) and copies
   everything else, including hidden camera sidecars and empty folders.
-- `--json` prints a full machine-readable report.
+- `--json` on every command for scripting.
 
-Exit codes: `0` all verified, `1` usage or internal error, `3` failed,
-`4` preflight refused (nothing written).
+Exit codes: `0` all verified, `1` usage or internal error, `2` partial (a
+destination dropped out; resume), `3` failed, `4` preflight refused (nothing
+written), `5` paused or cancelled (resume). Exit `0` does not by itself mean
+SAFE TO FORMAT: check the verdict (or `safe_to_format` in `--json`).
 
 The exact verification algorithm, and the test that proves the cache bypass
 works, are in [`docs/VERIFICATION.md`](docs/VERIFICATION.md). Benchmarks,

@@ -148,13 +148,23 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Starts a new job: scan, preflight, journal it, then copy and verify.
-pub fn start(
+/// Everything decided before a job is created: scan, preflight, the card's
+/// MHL history and the final hash algorithms. Writes nothing.
+pub(crate) struct Prepared {
+    pub scan: Scan,
+    pub total: u64,
+    pub plan: preflight::Plan,
+    pub source_history: SourceHistory,
+    pub algos: Vec<HashAlgo>,
+    pub fingerprint: String,
+}
+
+fn prepare(
     spec: &JobSpec,
-    journal: &mut Journal,
+    journal: &Journal,
     opts: &RunOptions,
     on_event: &mut dyn FnMut(&Event),
-) -> Result<JobReport, JobError> {
+) -> Result<Prepared, JobError> {
     on_event(&Event::Stage { stage: Stage::Scan });
     let scan = scan::scan(&spec.source, &spec.ignore).map_err(PreflightError::Scan)?;
     let total: u64 = scan.files.iter().map(|f| f.size).sum();
@@ -207,9 +217,72 @@ pub fn start(
             examples: source_history.missing.iter().take(10).cloned().collect(),
         });
     }
+    let fingerprint = scan::fingerprint(&scan.files);
+    // Human-error guard (plan §1.3): the same card contents offloaded before.
+    let earlier = journal.completed_jobs_with_fingerprint(&fingerprint)?;
+    if !earlier.is_empty() && !scan.files.is_empty() {
+        plan.warnings.push(Warning::AlreadyOffloaded {
+            jobs: earlier.iter().map(|j| j.id.clone()).collect(),
+        });
+    }
     for w in &plan.warnings {
         on_event(&Event::Warning { warning: w.clone() });
     }
+    Ok(Prepared {
+        scan,
+        total,
+        plan,
+        source_history,
+        algos,
+        fingerprint,
+    })
+}
+
+/// What a job would do, without writing anything: scan, preflight (with
+/// every refusal and warning), the final destination folders and hashes.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Preview {
+    pub source: PathBuf,
+    /// `<destination>/<subfolder>/<card>` per destination.
+    pub roots: Vec<PathBuf>,
+    pub files: usize,
+    pub bytes: u64,
+    pub algos: Vec<HashAlgo>,
+    pub warnings: Vec<Warning>,
+}
+
+pub fn preview(
+    spec: &JobSpec,
+    journal: &Journal,
+    opts: &RunOptions,
+    on_event: &mut dyn FnMut(&Event),
+) -> Result<Preview, JobError> {
+    let p = prepare(spec, journal, opts, on_event)?;
+    Ok(Preview {
+        source: std::fs::canonicalize(&spec.source).unwrap_or_else(|_| spec.source.clone()),
+        roots: p.plan.roots,
+        files: p.scan.files.len(),
+        bytes: p.total,
+        algos: p.algos,
+        warnings: p.plan.warnings,
+    })
+}
+
+/// Starts a new job: scan, preflight, journal it, then copy and verify.
+pub fn start(
+    spec: &JobSpec,
+    journal: &mut Journal,
+    opts: &RunOptions,
+    on_event: &mut dyn FnMut(&Event),
+) -> Result<JobReport, JobError> {
+    let Prepared {
+        scan,
+        plan,
+        source_history,
+        algos,
+        fingerprint,
+        ..
+    } = prepare(spec, journal, opts, on_event)?;
 
     let n_dest = plan.roots.len();
     let data = JobData {
@@ -222,12 +295,14 @@ pub fn start(
             chunk_size: spec.chunk_size,
             buffers: spec.buffers,
             ignore: spec.ignore.clone(),
-            fingerprint: scan::fingerprint(&scan.files),
+            fingerprint,
             phase: JobPhase::Running,
             reason: None,
             options: JobOptions {
                 min_copies: spec.min_copies,
                 legacy_mhl: spec.legacy_mhl,
+                subfolder: spec.subfolder.clone(),
+                tokens: spec.tokens.clone(),
             },
         },
         dests: plan
@@ -240,6 +315,7 @@ pub fn start(
                 reason: None,
                 sync_method: None,
                 mhl: Vec::new(),
+                devices: Vec::new(),
             })
             .collect(),
         files: scan
@@ -288,14 +364,19 @@ pub fn start(
     // full folder tree, including empty folders.
     for d in 0..n_dest {
         let root = ctx.data.dests[d].root.clone();
-        let res = std::fs::create_dir(&root).and_then(|_| {
-            scan.dirs
-                .iter()
-                .try_for_each(|x| std::fs::create_dir_all(root.join(x)))
-        });
+        let parent = root.parent().map(Path::to_path_buf).unwrap_or_default();
+        let res = std::fs::create_dir_all(&parent)
+            .and_then(|_| std::fs::create_dir(&root))
+            .and_then(|_| {
+                scan.dirs
+                    .iter()
+                    .try_for_each(|x| std::fs::create_dir_all(root.join(x)))
+            });
         if let Err(e) = res {
             ctx.dest_unavailable(d, DestState::Lost, format!("cannot create folders: {e}"))?;
+            continue;
         }
+        record_devices(&mut ctx, d)?;
     }
 
     drive(&mut ctx, &scan)?;
@@ -380,10 +461,35 @@ pub fn resume(
         }
         remove_temp_files(&root);
         reconcile_dest(&mut ctx, d)?;
+        if ctx.data.dests[d].devices.is_empty() {
+            record_devices(&mut ctx, d)?;
+        }
     }
 
     drive(&mut ctx, &scan)?;
     Ok(report(&ctx, &scan, Vec::new()))
+}
+
+/// Stores which physical devices a destination is on, for the catalogue.
+fn record_devices(ctx: &mut Ctx, d: usize) -> Result<(), JobError> {
+    let root = ctx.data.dests[d].root.clone();
+    if let Ok(set) = ctx.opts.io.devices(&root) {
+        ctx.data.dests[d].devices = set.iter().map(device_label).collect();
+        ctx.save_dest(d)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn device_label(d: &wrangle_io::PhysicalDevice) -> String {
+    match d {
+        wrangle_io::PhysicalDevice::Disk {
+            id,
+            bsd_or_kernel_name,
+            ..
+        } => format!("{id} ({bsd_or_kernel_name})"),
+        wrangle_io::PhysicalDevice::Network { server, share } => format!("//{server}/{share}"),
+        wrangle_io::PhysicalDevice::Unknown { hint } => format!("unknown ({hint})"),
+    }
 }
 
 /// Brings one destination's journal state in line with what is on disk after
@@ -488,6 +594,12 @@ fn drive(ctx: &mut Ctx, scan: &Scan) -> Result<(), JobError> {
     ctx.journal.set_phase(&id, phase, reason.as_deref())?;
     ctx.emit(Event::Stage { stage: Stage::Done });
     Ok(())
+}
+
+fn unix(t: SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn show_rel(r: &Path) -> String {
@@ -646,6 +758,9 @@ fn report(ctx: &Ctx, scan: &Scan, mut warnings: Vec<Warning>) -> JobReport {
             .iter()
             .map(|r| show_rel(r))
             .collect(),
+        created_unix: unix(data.job.created),
+        finished_unix: unix(SystemTime::now()),
+        tokens: data.job.options.tokens.clone(),
         reason: data.job.reason.clone(),
         total_bytes: data.files.iter().map(|f| f.size).sum(),
         files,

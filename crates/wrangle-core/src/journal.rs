@@ -21,13 +21,19 @@ use wrangle_io::SyncMethod;
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 /// Upgrades a version-1 journal (Phase 1 development builds).
 const MIGRATE_1_TO_2: &str = r#"
 ALTER TABLE jobs ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE destinations ADD COLUMN mhl TEXT;
 ALTER TABLE files ADD COLUMN other_hashes TEXT;
+"#;
+
+/// Version 3: the physical devices behind each destination (catalogue).
+const MIGRATE_2_TO_3: &str = r#"
+ALTER TABLE destinations ADD COLUMN devices_json TEXT;
+CREATE INDEX IF NOT EXISTS jobs_fingerprint ON jobs(fingerprint);
 "#;
 
 const SCHEMA: &str = r#"
@@ -56,6 +62,7 @@ CREATE TABLE destinations (
     reason      TEXT,
     sync_method TEXT,
     mhl         TEXT,
+    devices_json TEXT,
     PRIMARY KEY (job_id, idx)
 );
 CREATE TABLE files (
@@ -90,6 +97,7 @@ CREATE TABLE events (
 );
 CREATE INDEX events_job ON events(job_id);
 CREATE INDEX files_rel ON files(rel_display);
+CREATE INDEX jobs_fingerprint ON jobs(fingerprint);
 "#;
 
 // ---------------------------------------------------------------------------
@@ -157,6 +165,12 @@ pub struct JobOptions {
     /// Also write a legacy MHL 1.1 file on each destination.
     #[serde(default)]
     pub legacy_mhl: bool,
+    /// Folders between each destination and the card folder (from tokens).
+    #[serde(default)]
+    pub subfolder: PathBuf,
+    /// Token values (production, camera, reel, …) for reports.
+    #[serde(default)]
+    pub tokens: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +182,9 @@ pub struct DestRow {
     pub sync_method: Option<SyncMethod>,
     /// MHL files written for this destination, relative to its root.
     pub mhl: Vec<String>,
+    /// The physical devices behind it when the job ran (catalogue: which
+    /// drive holds a clip, even when it is offline).
+    pub devices: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +207,35 @@ pub struct FileRow {
     /// Hashes in the job's other algorithms, from the same copy stream.
     pub other_hashes: Vec<Digest>,
     pub dests: Vec<FileDest>,
+}
+
+/// One file found by [`Journal::find`], with every copy of it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CatalogueHit {
+    pub job_id: String,
+    #[serde(skip)]
+    pub file_idx: usize,
+    /// Relative to the card / source folder.
+    pub path: String,
+    pub size: u64,
+    /// `algo:hex` for every algorithm of the job.
+    pub hashes: Vec<String>,
+    pub job_created_unix: i64,
+    pub source: String,
+    pub job_phase: String,
+    pub copies: Vec<CatalogueCopy>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CatalogueCopy {
+    /// The card folder on that destination.
+    pub root: String,
+    /// Physical devices it was on (serials where known).
+    pub devices: Vec<String>,
+    /// active, lost or full (when the job last ran).
+    pub destination_state: String,
+    /// pending, writing, written, verified or failed.
+    pub state: String,
 }
 
 /// One line of `wrangle status`.
@@ -412,6 +458,14 @@ pub(crate) fn civil_from_unix(t: i64) -> (i64, u32, u32, u32, u32, u32) {
 
 /// Where the journal lives: `$WRANGLE_HOME/wrangle.db`, else the platform's
 /// per-user data folder.
+/// Wrangle's per-user data folder (journal, report library).
+pub fn data_dir() -> PathBuf {
+    default_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+}
+
 pub fn default_path() -> PathBuf {
     if let Some(h) = std::env::var_os("WRANGLE_HOME") {
         return PathBuf::from(h).join("wrangle.db");
@@ -464,8 +518,11 @@ impl Journal {
         if v == 0 {
             conn.execute_batch(SCHEMA)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else if v == 1 {
-            conn.execute_batch(MIGRATE_1_TO_2)?;
+        } else if v < SCHEMA_VERSION {
+            if v < 2 {
+                conn.execute_batch(MIGRATE_1_TO_2)?;
+            }
+            conn.execute_batch(MIGRATE_2_TO_3)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if v != SCHEMA_VERSION {
             return Err(conv_err(format!(
@@ -505,8 +562,8 @@ impl Journal {
         )?;
         for (i, d) in data.dests.iter().enumerate() {
             tx.execute(
-                "INSERT INTO destinations (job_id, idx, parent, root, root_display, state, reason, sync_method) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO destinations (job_id, idx, parent, root, root_display, state, reason, \
+                 sync_method, devices_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     j.id,
                     i as i64,
@@ -516,6 +573,7 @@ impl Journal {
                     d.state.as_str(),
                     d.reason,
                     d.sync_method.map(sync_str),
+                    serde_json::to_string(&d.devices).expect("strings serialise"),
                 ],
             )?;
         }
@@ -592,7 +650,7 @@ impl Journal {
         };
 
         let mut stmt = self.conn.prepare(
-            "SELECT parent, root, state, reason, sync_method, mhl FROM destinations WHERE job_id = ?1 ORDER BY idx",
+            "SELECT parent, root, state, reason, sync_method, mhl, devices_json FROM destinations WHERE job_id = ?1 ORDER BY idx",
         )?;
         let dests = stmt
             .query_map(params![id], |r| {
@@ -603,10 +661,11 @@ impl Journal {
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
                 ))
             })?
             .map(|row| {
-                let (p, root, st, reason, sm, mhl) = row?;
+                let (p, root, st, reason, sm, mhl, devs) = row?;
                 Ok(DestRow {
                     parent: path_from_bytes(&p),
                     root: path_from_bytes(&root),
@@ -614,6 +673,10 @@ impl Journal {
                     reason,
                     sync_method: sm.as_deref().and_then(parse_sync),
                     mhl: mhl
+                        .map(|m| serde_json::from_str(&m).map_err(conv_err))
+                        .transpose()?
+                        .unwrap_or_default(),
+                    devices: devs
                         .map(|m| serde_json::from_str(&m).map_err(conv_err))
                         .transpose()?
                         .unwrap_or_default(),
@@ -700,8 +763,8 @@ impl Journal {
 
     pub fn set_dest(&mut self, id: &str, d: usize, row: &DestRow) -> Result<()> {
         self.conn.execute(
-            "UPDATE destinations SET state = ?3, reason = ?4, sync_method = ?5, mhl = ?6 \
-             WHERE job_id = ?1 AND idx = ?2",
+            "UPDATE destinations SET state = ?3, reason = ?4, sync_method = ?5, mhl = ?6, \
+             devices_json = ?7 WHERE job_id = ?1 AND idx = ?2",
             params![
                 id,
                 d as i64,
@@ -709,6 +772,7 @@ impl Journal {
                 row.reason,
                 row.sync_method.map(sync_str),
                 serde_json::to_string(&row.mhl).expect("strings serialise"),
+                serde_json::to_string(&row.devices).expect("strings serialise"),
             ],
         )?;
         Ok(())
@@ -759,6 +823,116 @@ impl Journal {
             params![id, now_unix(), kind, detail],
         )?;
         Ok(())
+    }
+
+    /// Completed jobs of a card with this fingerprint (same contents),
+    /// most recent first: "this card was already offloaded".
+    pub fn completed_jobs_with_fingerprint(&self, fingerprint: &str) -> Result<Vec<JobSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, source_display, phase, reason FROM jobs \
+             WHERE fingerprint = ?1 AND phase = 'completed' ORDER BY created_unix DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![fingerprint], |r| {
+            Ok(JobSummary {
+                id: r.get(0)?,
+                source: r.get(1)?,
+                phase: r.get(2)?,
+                reason: r.get(3)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Catalogue search (plan §1.3, §5.5): every copy of every file whose
+    /// path matches `query`, across all jobs ever run. `query` is a
+    /// case-insensitive substring, or a pattern with `*` and `?`.
+    pub fn find(&self, query: &str, limit: usize) -> Result<Vec<CatalogueHit>> {
+        let mut pat = String::new();
+        let glob = query.contains(['*', '?']);
+        if !glob {
+            pat.push('%');
+        }
+        for c in query.chars() {
+            match c {
+                '%' | '_' | '\\' => {
+                    pat.push('\\');
+                    pat.push(c);
+                }
+                '*' => pat.push('%'),
+                '?' => pat.push('_'),
+                c => pat.push(c),
+            }
+        }
+        if !glob {
+            pat.push('%');
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT f.job_id, f.idx, f.rel_display, f.size, f.source_hash, f.other_hashes, \
+                    j.created_unix, j.source_display, j.phase, \
+                    d.idx, d.root_display, d.devices_json, d.state, fd.state, fd.hash \
+             FROM files f \
+             JOIN jobs j ON j.id = f.job_id \
+             JOIN file_dest fd ON fd.job_id = f.job_id AND fd.file_idx = f.idx \
+             JOIN destinations d ON d.job_id = f.job_id AND d.idx = fd.dest_idx \
+             WHERE f.rel_display LIKE ?1 ESCAPE '\\' \
+             ORDER BY j.created_unix DESC, f.job_id, f.idx, d.idx",
+        )?;
+        let rows = stmt.query_map(params![pat], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, String>(13)?,
+            ))
+        })?;
+        let mut hits: Vec<CatalogueHit> = Vec::new();
+        for row in rows {
+            let (job, idx, rel, size, sh, oh, created, source, phase, root, devs, dstate, state) =
+                row?;
+            let copy = CatalogueCopy {
+                root,
+                devices: devs
+                    .and_then(|d| serde_json::from_str(&d).ok())
+                    .unwrap_or_default(),
+                destination_state: dstate,
+                state,
+            };
+            match hits.last_mut() {
+                Some(h) if h.job_id == job && h.file_idx == idx as usize => h.copies.push(copy),
+                _ => {
+                    if hits.len() == limit {
+                        break;
+                    }
+                    let mut hashes: Vec<String> = sh.into_iter().collect();
+                    hashes.extend(
+                        oh.unwrap_or_default()
+                            .split_whitespace()
+                            .map(str::to_string),
+                    );
+                    hits.push(CatalogueHit {
+                        job_id: job,
+                        file_idx: idx as usize,
+                        path: rel,
+                        size: size as u64,
+                        hashes,
+                        job_created_unix: created,
+                        source,
+                        job_phase: phase,
+                        copies: vec![copy],
+                    })
+                }
+            }
+        }
+        Ok(hits)
     }
 
     /// Most recent first.
