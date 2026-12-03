@@ -16,6 +16,8 @@ serde.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 tempfile.workspace = true
+proptest = "1"

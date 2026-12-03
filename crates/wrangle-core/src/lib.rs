@@ -12,6 +12,7 @@ mod copy;
 mod engine;
 pub mod io;
 pub mod journal;
+pub mod names;
 mod preflight;
 mod scan;
 mod verify;
