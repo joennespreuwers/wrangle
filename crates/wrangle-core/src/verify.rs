@@ -228,6 +228,24 @@ fn apply(ctx: &mut Ctx, who: Who, i: usize, r: Outcome) -> Result<(), JobError> 
                     format!("read error during verify: {e}")
                 }
             };
+            if ctx.data.files[i].dests[d].preexisting {
+                // Not ours: never deleted, never overwritten, never re-copied.
+                let reason = format!(
+                    "a different file with this name was already at the destination \
+                     ({problem}); it was left untouched. Move it away and resume, or \
+                     offload into a new folder (--existing suffix)"
+                );
+                let fd = &mut ctx.data.files[i].dests[d];
+                fd.state = FdState::Failed;
+                fd.error = Some(reason.clone());
+                ctx.save_file(i, &[d])?;
+                ctx.emit(Event::FileFailed {
+                    path,
+                    destination: Some(d),
+                    reason,
+                });
+                return Ok(());
+            }
             let attempts = ctx.data.files[i].dests[d].attempts;
             if attempts < MAX_WRITE_ATTEMPTS {
                 // Delete the bad copy (ours: written by this job) and re-copy.

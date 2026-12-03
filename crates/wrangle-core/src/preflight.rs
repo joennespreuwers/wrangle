@@ -3,7 +3,7 @@
 use crate::io::Io;
 use crate::names::{self, FsFamily, Host};
 use crate::scan::Scan;
-use crate::JobSpec;
+use crate::{ExistingFolder, JobSpec};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +46,8 @@ pub enum PreflightError {
         fs: FsFamily,
         files: Vec<PathBuf>,
     },
+    #[error("cannot merge into {path}: {reason}")]
+    MergeConflict { path: PathBuf, reason: String },
     #[error("bad destination subfolder {0:?}: it must be a relative path of plain folder names")]
     BadSubfolder(PathBuf),
     #[error("the source's MHL history cannot be read: {0}")]
@@ -84,11 +86,20 @@ pub enum Warning {
     SymlinksSkipped { count: usize },
     /// Zero-byte files are often a camera fault (plan §5.2).
     ZeroByteFiles { count: usize },
+    /// The card folder already exists on a destination: Wrangle copies into
+    /// it, re-hashing the files already there instead of trusting them.
+    Merging {
+        root: PathBuf,
+        existing_files: usize,
+    },
 }
 
 pub(crate) struct Plan {
     /// `<dest>/<subfolder>/<source name>` per destination, in input order.
     pub roots: Vec<PathBuf>,
+    /// Per destination: per scanned file, is it already there (merge)?
+    /// Empty when the destination folder is new.
+    pub preexisting: Vec<Vec<bool>>,
     pub warnings: Vec<Warning>,
 }
 
@@ -205,19 +216,31 @@ pub(crate) fn preflight(
         .ok_or_else(|| PreflightError::SourceHasNoName(source.clone()))?
         .to_owned();
 
-    if spec.subfolder.is_absolute()
-        || spec
-            .subfolder
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-    {
-        return Err(PreflightError::BadSubfolder(spec.subfolder.clone()));
+    if !spec.subfolders.is_empty() && spec.subfolders.len() != spec.destinations.len() {
+        return Err(PreflightError::BadSubfolder(PathBuf::from(format!(
+            "{} subfolders for {} destinations",
+            spec.subfolders.len(),
+            spec.destinations.len()
+        ))));
+    }
+    for sub in std::iter::once(&spec.subfolder).chain(&spec.subfolders) {
+        if sub.is_absolute()
+            || sub
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(PreflightError::BadSubfolder(sub.clone()));
+        }
     }
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut roots = Vec::new();
-    let mut by_volume: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    // Per volume: (destination, bytes it still needs).
+    let mut by_volume: HashMap<u64, Vec<(PathBuf, u64)>> = HashMap::new();
+    let mut preexisting = Vec::new();
+    let mut warnings = Vec::new();
 
-    for d in &spec.destinations {
+    for (di, d) in spec.destinations.iter().enumerate() {
+        let sub = spec.subfolder_for(di);
         if !d.is_dir() {
             return Err(PreflightError::DestinationMissing(d.clone()));
         }
@@ -226,45 +249,65 @@ pub(crate) fn preflight(
             return Err(PreflightError::DuplicateDestination(d.clone()));
         }
         seen.push(dc.clone());
-        let root = dc.join(&spec.subfolder).join(&name);
+        let mut root = dc.join(sub).join(&name);
         if root.starts_with(&source) || source.starts_with(&dc) {
             return Err(PreflightError::Nested {
                 src: source.clone(),
                 dest: d.clone(),
             });
         }
+        let mut existing = Vec::new();
         if root.symlink_metadata().is_ok() {
-            return Err(PreflightError::TargetExists(root));
+            match spec.existing {
+                ExistingFolder::Fail => return Err(PreflightError::TargetExists(root)),
+                ExistingFolder::Suffix => root = free_suffix(&root),
+                ExistingFolder::Merge => {
+                    existing = merge_check(&root, scan)?;
+                    let n = existing.iter().filter(|&&e| e).count();
+                    warnings.push(Warning::Merging {
+                        root: root.clone(),
+                        existing_files: n,
+                    });
+                }
+            }
         }
-        check_names(io, &dc, &root, &spec.subfolder, scan)?;
+        let need: u64 = scan
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !existing.get(*i).copied().unwrap_or(false))
+            .map(|(_, f)| f.size)
+            .sum();
+        preexisting.push(existing);
+        check_names(io, &dc, &root, sub, scan)?;
         probe_writable(&dc)?;
         let vol = wrangle_io::volume_id(&dc).map_err(|error| PreflightError::Io {
             path: d.clone(),
             error,
         })?;
-        by_volume.entry(vol).or_default().push(dc.clone());
+        by_volume.entry(vol).or_default().push((dc.clone(), need));
         roots.push(root);
     }
 
-    // Free space per volume: every destination on it needs a full copy.
-    // Margin: 1 % plus 64 MiB for reports/MHL later.
-    let need_one = total + total / 100 + (64 << 20);
+    // Free space per volume: every destination on it needs a full copy of
+    // what it doesn't hold yet. Margin: 1 % plus 64 MiB for reports/MHL.
+    let _ = total;
     for dests in by_volume.values() {
-        let need = need_one * dests.len() as u64;
-        let have = wrangle_io::free_space(&dests[0]).map_err(|error| PreflightError::Io {
-            path: dests[0].clone(),
+        let need: u64 = dests.iter().map(|(_, n)| n + n / 100 + (64 << 20)).sum();
+        let first = &dests[0].0;
+        let have = wrangle_io::free_space(first).map_err(|error| PreflightError::Io {
+            path: first.clone(),
             error,
         })?;
         if have < need {
             return Err(PreflightError::NoSpace {
-                path: dests[0].clone(),
+                path: first.clone(),
                 need,
                 have,
             });
         }
     }
 
-    let mut warnings = Vec::new();
     // Physical devices: same volume always means same device.
     let lookup = |p: &Path, warnings: &mut Vec<Warning>| -> Option<DeviceSet> {
         match io.devices(p) {
@@ -328,7 +371,52 @@ pub(crate) fn preflight(
     if zero > 0 {
         warnings.push(Warning::ZeroByteFiles { count: zero });
     }
-    Ok(Plan { roots, warnings })
+    Ok(Plan {
+        roots,
+        preexisting,
+        warnings,
+    })
+}
+
+/// `<card>_2`, `<card>_3`, … : the first name that doesn't exist.
+fn free_suffix(root: &Path) -> PathBuf {
+    let name = root.file_name().unwrap_or_default().to_string_lossy();
+    (2..)
+        .map(|n| root.with_file_name(format!("{name}_{n}")))
+        .find(|p| p.symlink_metadata().is_err())
+        .expect("a free name")
+}
+
+/// Merging into an existing card folder: which scanned files are already
+/// there. Refuses when something on the destination has the wrong type (a
+/// folder where the card has a file, or the reverse).
+fn merge_check(root: &Path, scan: &Scan) -> Result<Vec<bool>, PreflightError> {
+    let conflict = |path: PathBuf, reason: &str| PreflightError::MergeConflict {
+        path,
+        reason: reason.to_string(),
+    };
+    if !root.is_dir() {
+        return Err(conflict(root.to_path_buf(), "it is not a folder"));
+    }
+    for d in &scan.dirs {
+        let p = root.join(d);
+        if let Ok(m) = p.symlink_metadata() {
+            if !m.is_dir() {
+                return Err(conflict(p, "the card has a folder here"));
+            }
+        }
+    }
+    scan.files
+        .iter()
+        .map(|f| {
+            let p = root.join(&f.rel);
+            match p.symlink_metadata() {
+                Ok(m) if m.is_file() => Ok(true),
+                Ok(_) => Err(conflict(p, "the card has a file here")),
+                Err(_) => Ok(false),
+            }
+        })
+        .collect()
 }
 
 /// Writes and deletes a probe file (plan §5.1).
@@ -376,6 +464,14 @@ impl std::fmt::Display for Warning {
             Warning::ZeroByteFiles { count } => {
                 format!("{count} zero-byte file(s) on the source: often a camera fault, check them")
             }
+            Warning::Merging {
+                root,
+                existing_files,
+            } => format!(
+                "{} already exists: copying into it; {existing_files} file(s) already there \
+                 will be re-read and compared, never overwritten",
+                root.display()
+            ),
             Warning::SourceHistory {
                 folders,
                 added_algos,

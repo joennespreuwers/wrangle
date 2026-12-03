@@ -23,6 +23,12 @@ what is really on the media, writes ASC MHL, and tells you when the card is
 - Copies everything on the card, including hidden camera sidecars and empty
   folders, and skips only OS junk (`.DS_Store`, `._*`, `.Spotlight-V100`, …).
   The card's own folder structure is never changed.
+- Never overwrites. If the card folder is already on a drive (an earlier
+  offload, or a card that has since shot more clips), Wrangle merges into it:
+  files already there are re-read and compared with the card, never trusted
+  on name or size, and only missing files are copied. A different file with
+  the same name fails and is left untouched. `--existing suffix` copies into
+  `A001_2` instead; `--existing fail` refuses.
 
 **Verify**
 
@@ -46,6 +52,9 @@ what is really on the media, writes ASC MHL, and tells you when the card is
   separate **physical** drives (two folders on one disk, or a copy on the
   card's own device, don't count), with no failures and an unchanged card.
 - Otherwise **NOT SAFE**, with every reason.
+- Some USB bridges and RAID boxes report no drive identity; those count as
+  one drive unless you sign off that they are separate
+  (`--unknown-drives-are-separate <initials>`), which the report records.
 
 **Crash-safe**
 
@@ -68,8 +77,11 @@ what is really on the media, writes ASC MHL, and tells you when the card is
 **Naming, reports and catalogue**
 
 - Folder naming with tokens
-  (`{production}/{date:%Y%m%d}_Day{shootday:02}/{camera}`) and TOML presets.
-  `--dry-run` shows the final paths first.
+  (`{production}/{date:%Y%m%d}_Day{shootday:02}/{camera}`, `{dest_name}` for
+  the drive's name) and TOML presets. `--dry-run` shows the final paths first.
+- Presets can name destination drives by volume label or UUID instead of a
+  path, so a changed mount point or drive letter doesn't matter
+  (`wrangle volumes` lists them).
 - TXT, CSV and JSON reports, problems first, in `_reports/` next to the card
   on every destination and in a local library.
 - Every job goes into a searchable catalogue (`wrangle find`).
@@ -84,6 +96,7 @@ wrangle resume <job-id>          # after a pause, crash or unplugged drive
 wrangle verify /Volumes/RAID_01/Day03/A001   # re-check a drive against its MHL
 wrangle find A003C012            # which drives hold this clip?
 wrangle status                   # recent jobs
+wrangle volumes                  # drive labels and UUIDs, for presets
 wrangle bench --dest /Volumes/SHUTTLE_1      # reproducible speed test
 ```
 

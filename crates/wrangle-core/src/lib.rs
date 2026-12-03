@@ -69,6 +69,45 @@ impl std::str::FromStr for VerifyMode {
     }
 }
 
+/// What to do when `<dest>/<subfolder>/<card>` already exists (plan §5.1).
+/// Wrangle never overwrites a file, whatever the policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExistingFolder {
+    /// Copy into it. Files already there with the same name are not written
+    /// again: they count as verified only once an uncached re-hash matches
+    /// the source. A different file with the same name fails (it is never
+    /// overwritten).
+    #[default]
+    Merge,
+    /// Copy into `<card>_2` (or the next free number) instead.
+    Suffix,
+    /// Refuse the job.
+    Fail,
+}
+
+impl ExistingFolder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExistingFolder::Merge => "merge",
+            ExistingFolder::Suffix => "suffix",
+            ExistingFolder::Fail => "fail",
+        }
+    }
+}
+
+impl std::str::FromStr for ExistingFolder {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "merge" => Ok(ExistingFolder::Merge),
+            "suffix" => Ok(ExistingFolder::Suffix),
+            "fail" => Ok(ExistingFolder::Fail),
+            _ => Err(format!("unknown policy '{s}' (merge, suffix, fail)")),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct JobSpec {
     /// The folder to offload (e.g. a mounted card `/Volumes/A001`).
@@ -89,9 +128,18 @@ pub struct JobSpec {
     /// `Feature/20261203_Day03/A` from tokens (plan §4). Relative, plain
     /// names only. The card's own structure below it is never changed.
     pub subfolder: PathBuf,
+    /// Per-destination subfolders, in destination order, when they differ
+    /// (a template using `{dest_name}`). Empty: `subfolder` for all.
+    pub subfolders: Vec<PathBuf>,
     /// Token values used for naming (production, camera, reel, …), kept for
     /// reports.
     pub tokens: std::collections::BTreeMap<String, String>,
+    /// When the card folder already exists on a destination.
+    pub existing: ExistingFolder,
+    /// Initials of whoever signs off on counting drives that report no
+    /// identity as separate physical devices for SAFE TO FORMAT (plan
+    /// §3.7). Recorded in the report. `None`: unknown drives count as one.
+    pub unknown_devices_sign_off: Option<String>,
     /// File/dir names skipped as OS junk. Matched on the final path component;
     /// a trailing `*` is a prefix match.
     pub ignore: Vec<String>,
@@ -102,6 +150,11 @@ pub struct JobSpec {
 }
 
 impl JobSpec {
+    /// The subfolder for destination `d`.
+    pub fn subfolder_for(&self, d: usize) -> &std::path::Path {
+        self.subfolders.get(d).unwrap_or(&self.subfolder)
+    }
+
     pub fn new(source: impl Into<PathBuf>, destinations: Vec<PathBuf>) -> Self {
         JobSpec {
             source: source.into(),
@@ -111,7 +164,10 @@ impl JobSpec {
             min_copies: 2,
             legacy_mhl: false,
             subfolder: PathBuf::new(),
+            subfolders: Vec::new(),
             tokens: Default::default(),
+            existing: ExistingFolder::Merge,
+            unknown_devices_sign_off: None,
             ignore: DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect(),
             chunk_size: 8 << 20,
             buffers: 16,
@@ -255,6 +311,9 @@ pub enum DestStatus {
 pub struct DestFile {
     pub status: DestStatus,
     pub hash: Option<Digest>,
+    /// The file was already at the destination (merge): not written by this
+    /// job, verified by re-hashing it.
+    pub already_present: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

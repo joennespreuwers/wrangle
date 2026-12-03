@@ -4,7 +4,9 @@
 //! * at least N verified copies (mode `dest` or `source+dest`),
 //! * on at least N distinct physical devices (two folders on one drive, or
 //!   two volumes in one APFS container, count once; unknown identities count
-//!   as the same device; a copy on the card's own device does not count),
+//!   as the same device unless someone signs off (initials, recorded in the
+//!   report) that they are separate drives; a copy on the card's own device
+//!   does not count),
 //! * every file of the scan verified on each counted copy, zero failures
 //!   anywhere,
 //! * an MHL generation written on each counted copy,
@@ -16,7 +18,7 @@ use crate::engine::{Ctx, StopReason};
 use crate::journal::{DestState, FdState};
 use crate::VerifyMode;
 use serde::Serialize;
-use wrangle_io::{same_physical, DeviceSet};
+use wrangle_io::{same_physical, DeviceSet, PhysicalDevice};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SafeToFormat {
@@ -28,6 +30,76 @@ pub struct SafeToFormat {
     pub counted_copies: usize,
     /// Empty when safe.
     pub reasons: Vec<String>,
+    /// Initials of whoever signed off on counting drives of unknown identity
+    /// as separate devices, when that sign-off was given for the job.
+    pub unknown_devices_sign_off: Option<String>,
+    /// Copies that only count because of that sign-off.
+    pub counted_on_sign_off: Vec<String>,
+}
+
+/// Which complete destinations count as separate physical copies. Returns
+/// (counted destinations, any unknown identity seen, reasons for the rest).
+fn count_devices(
+    complete: &[usize],
+    source_devices: Option<&DeviceSet>,
+    devices: &[Option<DeviceSet>],
+    signed: bool,
+) -> (Vec<usize>, bool, Vec<String>) {
+    let empty = DeviceSet::new();
+    let mut reasons = Vec::new();
+    let mut counted: Vec<(usize, &DeviceSet)> = Vec::new();
+    let mut unknown = false;
+    for &d in complete {
+        let name = format!("destination {d}");
+        let set = match devices.get(d).and_then(|s| s.as_ref()) {
+            Some(set) => set,
+            None if signed => &empty,
+            None => {
+                reasons.push(format!(
+                    "{name}: its physical device could not be identified"
+                ));
+                continue;
+            }
+        };
+        unknown |= set.has_unknown();
+        if let Some(src) = source_devices {
+            if same_device(src, set, signed) {
+                reasons.push(format!(
+                    "{name} is on the same physical device as the source: not a backup"
+                ));
+                continue;
+            }
+        }
+        if counted.iter().any(|(_, c)| same_device(c, set, signed)) {
+            reasons.push(format!(
+                "{name} is on the same physical device as another copy: counts once"
+            ));
+            continue;
+        }
+        counted.push((d, set));
+    }
+    (
+        counted.into_iter().map(|(d, _)| d).collect(),
+        unknown,
+        reasons,
+    )
+}
+
+/// `same_physical`, except that after a sign-off a device of unknown
+/// identity is taken to be its own drive: two sets are the same only if they
+/// share a device that was positively identified.
+fn same_device(a: &DeviceSet, b: &DeviceSet, signed: bool) -> bool {
+    if !signed {
+        return same_physical(a, b);
+    }
+    let known = |s: &DeviceSet| -> DeviceSet {
+        s.iter()
+            .filter(|d| !matches!(d, PhysicalDevice::Unknown { .. }))
+            .cloned()
+            .collect()
+    };
+    let (ka, kb) = (known(a), known(b));
+    !ka.is_empty() && !kb.is_empty() && same_physical(&ka, &kb)
 }
 
 /// `devices[d]` = destination `d`'s physical devices (`None`: lookup failed).
@@ -39,6 +111,14 @@ pub(crate) fn evaluate(
 ) -> SafeToFormat {
     let data = &ctx.data;
     let required = data.job.options.min_copies.max(1);
+    let sign_off = data
+        .job
+        .options
+        .unknown_devices_sign_off
+        .clone()
+        .filter(|s| !s.trim().is_empty());
+    let signed = sign_off.is_some();
+    let mut on_sign_off = Vec::new();
     let mut reasons = Vec::new();
 
     match &ctx.stop {
@@ -111,32 +191,18 @@ pub(crate) fn evaluate(
     }
 
     // Distinct physical devices, never the source's own.
-    let mut counted: Vec<&DeviceSet> = Vec::new();
-    let mut unknown = false;
-    for d in complete {
-        let name = format!("destination {d}");
-        let Some(set) = devices.get(d).and_then(|s| s.as_ref()) else {
-            reasons.push(format!(
-                "{name}: its physical device could not be identified"
+    let (counted, unknown, device_reasons) =
+        count_devices(&complete, source_devices, devices, signed);
+    reasons.extend(device_reasons);
+    if signed {
+        // Name the copies that count only because of the sign-off.
+        let (strict, ..) = count_devices(&complete, source_devices, devices, false);
+        for d in counted.iter().filter(|d| !strict.contains(d)) {
+            on_sign_off.push(format!(
+                "destination {d} ({})",
+                data.dests[*d].root.display()
             ));
-            continue;
-        };
-        unknown |= set.has_unknown();
-        if let Some(src) = source_devices {
-            if same_physical(src, set) {
-                reasons.push(format!(
-                    "{name} is on the same physical device as the source: not a backup"
-                ));
-                continue;
-            }
         }
-        if counted.iter().any(|c| same_physical(c, set)) {
-            reasons.push(format!(
-                "{name} is on the same physical device as another copy: counts once"
-            ));
-            continue;
-        }
-        counted.push(set);
     }
     if counted.len() < required {
         let mut r = format!(
@@ -144,8 +210,11 @@ pub(crate) fn evaluate(
             counted.len(),
             if counted.len() == 1 { "y" } else { "ies" }
         );
-        if unknown {
-            r.push_str(" (devices of unknown identity count as one)");
+        if unknown && !signed {
+            r.push_str(
+                " (drives that report no identity count as one; sign off with \
+                 --unknown-drives-are-separate <initials> if you know they are separate)",
+            );
         }
         reasons.push(r);
     }
@@ -157,5 +226,7 @@ pub(crate) fn evaluate(
         required,
         counted_copies: counted.len(),
         reasons: if safe { Vec::new() } else { reasons },
+        unknown_devices_sign_off: sign_off,
+        counted_on_sign_off: on_sign_off,
     }
 }

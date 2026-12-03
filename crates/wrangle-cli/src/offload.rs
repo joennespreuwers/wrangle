@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 use wrangle_core::journal::Journal;
-use wrangle_core::naming::{self, Preset, Tokens};
-use wrangle_core::{JobError, JobSpec, RunOptions, VerifyMode};
+use wrangle_core::naming::{self, Preset, PresetDest, ResolvedDest, Tokens};
+use wrangle_core::{ExistingFolder, JobError, JobSpec, RunOptions, VerifyMode};
 use wrangle_hash::HashAlgo;
 use wrangle_report::Format;
 
@@ -17,7 +17,9 @@ use wrangle_report::Format;
 pub struct OffloadArgs {
     /// The card or folder to offload, e.g. /Volumes/A001.
     source: PathBuf,
-    /// A destination folder. Repeat for more copies. Added to the preset's.
+    /// A destination folder. Repeat for more copies. Added to the preset's
+    /// (presets can also name drives by volume label or UUID; see
+    /// `wrangle volumes`).
     #[arg(short, long = "dest")]
     dest: Vec<PathBuf>,
     /// A preset file (TOML): destinations, folder template, tokens, hashes,
@@ -50,6 +52,16 @@ pub struct OffloadArgs {
     /// Also write a legacy MHL 1.1 file next to the ASC MHL history.
     #[arg(long)]
     legacy_mhl: bool,
+    /// When the card folder already exists on a destination: merge (copy
+    /// into it; files already there are re-read and compared, never
+    /// overwritten), suffix (use <card>_2), or fail. Default: merge.
+    #[arg(long)]
+    existing: Option<ExistingFolder>,
+    /// Your initials: sign off that destinations whose drives report no
+    /// identity (some USB bridges, RAID boxes) really are separate drives,
+    /// so they count separately for SAFE TO FORMAT. Recorded in the report.
+    #[arg(long, value_name = "INITIALS")]
+    unknown_drives_are_separate: Option<String>,
     /// Report formats, comma-separated: txt, csv, json, or none. Written to
     /// `_reports/` next to the card on every destination and to the local
     /// library. Default: all three.
@@ -86,17 +98,43 @@ fn parse_formats(list: &[String]) -> Result<Vec<Format>, String> {
 
 /// Merges preset and command line into a job.
 pub fn build(a: &OffloadArgs) -> Result<Built, String> {
+    build_with(a, &|| {
+        wrangle_io::volumes().map_err(|e| format!("cannot list mounted volumes: {e}"))
+    })
+}
+
+/// [`build`] with the mounted volumes supplied (tests).
+pub fn build_with(
+    a: &OffloadArgs,
+    volumes: &dyn Fn() -> Result<Vec<wrangle_io::Volume>, String>,
+) -> Result<Built, String> {
     let preset = match &a.preset {
         Some(p) => Preset::load(p)?,
         None => Preset::default(),
     };
     let mut notes = Vec::new();
-    let mut dests = preset.destinations.clone();
+    let template = a.path.clone().or(preset.path.clone());
+    let per_dest = template.as_deref().is_some_and(naming::uses_dest_name);
+    let by_volume = preset
+        .destinations
+        .iter()
+        .any(|d| matches!(d, PresetDest::Volume(_)));
+    let vols = if by_volume || per_dest {
+        volumes()?
+    } else {
+        Vec::new()
+    };
+    let mut resolved: Vec<ResolvedDest> =
+        naming::resolve_destinations(&preset.destinations, &vols)?;
     for d in &a.dest {
-        if !dests.contains(d) {
-            dests.push(d.clone());
+        if !resolved.iter().any(|r| &r.path == d) {
+            resolved.push(ResolvedDest {
+                path: d.clone(),
+                name: naming::dest_name(d, &vols),
+            });
         }
     }
+    let dests: Vec<PathBuf> = resolved.iter().map(|r| r.path.clone()).collect();
     if dests.is_empty() {
         return Err(
             "no destination: give --dest (repeatable) or a preset with destinations".into(),
@@ -124,14 +162,33 @@ pub fn build(a: &OffloadArgs) -> Result<Built, String> {
         notes.push(w);
     }
     let tokens = Tokens::for_card(&a.source, date, camera, &custom);
-    let template = a.path.clone().or(preset.path.clone());
-    let subfolder = match &template {
-        Some(t) => tokens.expand(t)?,
-        None => PathBuf::new(),
+    let subfolders: Vec<PathBuf> = match &template {
+        Some(t) if per_dest => resolved
+            .iter()
+            .map(|r| tokens.for_dest(&r.name).expand(t))
+            .collect::<Result<_, _>>()?,
+        Some(t) => vec![tokens.expand(t)?],
+        None => vec![PathBuf::new()],
     };
 
     let mut spec = JobSpec::new(&a.source, dests);
-    spec.subfolder = subfolder;
+    spec.subfolder = subfolders[0].clone();
+    if per_dest {
+        spec.subfolders = subfolders;
+    }
+    spec.existing = match (&a.existing, &preset.existing) {
+        (Some(e), _) => *e,
+        (None, Some(e)) => {
+            ExistingFolder::from_str(e).map_err(|e| format!("preset existing: {e}"))?
+        }
+        (None, None) => ExistingFolder::Merge,
+    };
+    spec.unknown_devices_sign_off = a
+        .unknown_drives_are_separate
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     if let Some(m) = a.mode {
         spec.mode = m;
     } else if let Some(m) = &preset.mode {
@@ -275,6 +332,92 @@ mod tests {
     struct T {
         #[command(flatten)]
         a: OffloadArgs,
+    }
+
+    fn vol(mount: &str, label: &str, uuid: &str) -> wrangle_io::Volume {
+        wrangle_io::Volume {
+            mount: mount.into(),
+            label: Some(label.into()),
+            uuid: Some(uuid.into()),
+            fs: wrangle_io::FsType::Exfat,
+        }
+    }
+
+    fn fake_volumes() -> Result<Vec<wrangle_io::Volume>, String> {
+        Ok(vec![
+            vol("/Volumes/SHUTTLE_1", "SHUTTLE_1", "AAAA-1111"),
+            vol("/Volumes/RAID_01", "RAID_01", "BBBB-2222"),
+        ])
+    }
+
+    #[test]
+    fn preset_names_drives_by_label_and_uuid_with_dest_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let preset = dir.path().join("p.toml");
+        std::fs::write(
+            &preset,
+            r#"
+            path = "Day01/{dest_name}"
+            existing = "suffix"
+            destinations = [
+              { volume = "SHUTTLE_1" },
+              { uuid = "bbbb-2222", path = "Offloads" },
+            ]
+            "#,
+        )
+        .unwrap();
+        let t = T::parse_from([
+            "x",
+            "/Volumes/A001",
+            "--preset",
+            preset.to_str().unwrap(),
+            "--unknown-drives-are-separate",
+            " JS ",
+        ]);
+        let b = build_with(&t.a, &fake_volumes).unwrap();
+        assert_eq!(
+            b.spec.destinations,
+            vec![
+                PathBuf::from("/Volumes/SHUTTLE_1"),
+                PathBuf::from("/Volumes/RAID_01/Offloads")
+            ]
+        );
+        assert_eq!(
+            b.spec.subfolders,
+            vec![
+                PathBuf::from("Day01/SHUTTLE_1"),
+                PathBuf::from("Day01/RAID_01")
+            ]
+        );
+        assert_eq!(b.spec.existing, ExistingFolder::Suffix);
+        assert_eq!(b.spec.unknown_devices_sign_off.as_deref(), Some("JS"));
+    }
+
+    #[test]
+    fn unmounted_preset_drive_is_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let preset = dir.path().join("p.toml");
+        std::fs::write(&preset, r#"destinations = [{ volume = "SHUTTLE_9" }]"#).unwrap();
+        let t = T::parse_from(["x", "/Volumes/A001", "--preset", preset.to_str().unwrap()]);
+        let e = build_with(&t.a, &fake_volumes).unwrap_err();
+        assert!(e.contains("SHUTTLE_9") && e.contains("not mounted"), "{e}");
+        // A path that escapes the volume is refused.
+        std::fs::write(
+            &preset,
+            r#"destinations = [{ volume = "SHUTTLE_1", path = "../x" }]"#,
+        )
+        .unwrap();
+        assert!(build_with(&t.a, &fake_volumes)
+            .unwrap_err()
+            .contains("relative"));
+    }
+
+    #[test]
+    fn plain_paths_need_no_volume_lookup() {
+        let t = T::parse_from(["x", "/Volumes/A001", "-d", "/tmp/a", "--existing", "fail"]);
+        let b = build_with(&t.a, &|| panic!("volumes not needed")).unwrap();
+        assert!(b.spec.subfolders.is_empty());
+        assert_eq!(b.spec.existing, ExistingFolder::Fail);
     }
 
     #[test]

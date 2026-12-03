@@ -11,8 +11,9 @@
 //!   the laptop clock alone), `source_name` / `card_label` (the card folder
 //!   name), `reel` (defaults to the card label), `camera` (from the
 //!   preset's label rules, or a token), `machine`, `operator` (defaults to
-//!   the OS user). Any other token is a custom one from the preset or the
-//!   command line.
+//!   the OS user), `dest_name` (the destination drive's volume label: the
+//!   template is then expanded once per destination). Any other token is a
+//!   custom one from the preset or the command line.
 //! * A token value may not contain a path separator, and every resulting
 //!   folder name is checked against the destination filesystem in
 //!   preflight.
@@ -28,11 +29,18 @@ use std::path::{Path, PathBuf};
 /// name = "Feature"
 /// color = "#e8590c"
 /// path = "{production}/{date:%Y%m%d}_Day{shootday:02}/{camera}"
-/// destinations = ["/Volumes/SHUTTLE_1", "/Volumes/RAID_01"]
+/// # Paths, or drives by volume label / UUID (mount points and drive
+/// # letters change; labels and UUIDs don't). `path` is a folder on it.
+/// destinations = [
+///   "/Volumes/RAID_01",
+///   { volume = "SHUTTLE_1" },
+///   { uuid = "9F4C2E1A-7B3D-4E8F-A1C2-3D4E5F607182", path = "Offloads" },
+/// ]
 /// mode = "source+dest"
 /// hash = ["xxh64", "md5"]
 /// copies = 2
 /// legacy_mhl = true
+/// existing = "merge"               # or "suffix", "fail"
 /// reports = ["txt", "csv", "json"]
 /// card_pattern = "^[A-Z]\\d{3}$"   # warn when a card label doesn't match
 ///
@@ -53,11 +61,14 @@ pub struct Preset {
     /// Folder template between each destination and the card folder.
     pub path: Option<String>,
     #[serde(default)]
-    pub destinations: Vec<PathBuf>,
+    pub destinations: Vec<PresetDest>,
     pub mode: Option<String>,
     pub hash: Option<Vec<String>>,
     pub copies: Option<usize>,
     pub legacy_mhl: Option<bool>,
+    /// When the card folder already exists: "merge" (default), "suffix" or
+    /// "fail".
+    pub existing: Option<String>,
     pub reports: Option<Vec<String>>,
     /// A regex the card label should match (reel-name typo guard, §5.5).
     pub card_pattern: Option<String>,
@@ -65,6 +76,102 @@ pub struct Preset {
     pub tokens: BTreeMap<String, String>,
     #[serde(default)]
     pub camera_rules: Vec<CameraRule>,
+}
+
+/// A preset destination: a path, or a drive named by volume label or UUID
+/// plus an optional folder on it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum PresetDest {
+    Path(PathBuf),
+    Volume(VolumeDest),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeDest {
+    /// Volume label, e.g. `SHUTTLE_1`.
+    pub volume: Option<String>,
+    /// Volume UUID (macOS, Linux) or volume GUID (Windows). Wins over the
+    /// label when both are given.
+    pub uuid: Option<String>,
+    /// Folder on that volume (relative). Default: its root.
+    #[serde(default)]
+    pub path: PathBuf,
+}
+
+/// A destination resolved to a folder, with the drive's name for
+/// `{dest_name}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDest {
+    pub path: PathBuf,
+    pub name: String,
+}
+
+/// Resolves preset destinations against the mounted volumes. Paths are kept
+/// as they are; `{dest_name}` for them is the label of the volume holding
+/// them (or the folder name).
+pub fn resolve_destinations(
+    dests: &[PresetDest],
+    vols: &[wrangle_io::Volume],
+) -> Result<Vec<ResolvedDest>, String> {
+    dests
+        .iter()
+        .map(|d| match d {
+            PresetDest::Path(p) => Ok(ResolvedDest {
+                path: p.clone(),
+                name: dest_name(p, vols),
+            }),
+            PresetDest::Volume(v) => {
+                if v.volume.is_none() && v.uuid.is_none() {
+                    return Err("a destination table needs `volume` or `uuid`".into());
+                }
+                if v.path.is_absolute()
+                    || v.path
+                        .components()
+                        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                {
+                    return Err(format!(
+                        "destination path {:?} must be a relative folder on the volume",
+                        v.path
+                    ));
+                }
+                let vol = wrangle_io::find_volume(vols, v.volume.as_deref(), v.uuid.as_deref())?;
+                Ok(ResolvedDest {
+                    path: vol.mount.join(&v.path),
+                    name: vol
+                        .label
+                        .clone()
+                        .or_else(|| v.volume.clone())
+                        .unwrap_or_else(|| dest_name(&vol.mount, vols)),
+                })
+            }
+        })
+        .collect()
+}
+
+/// The label of the volume holding `path` (longest mount-point prefix), or
+/// else the folder's own name.
+pub fn dest_name(path: &Path, vols: &[wrangle_io::Volume]) -> String {
+    let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    vols.iter()
+        .filter(|v| p.starts_with(&v.mount))
+        .max_by_key(|v| v.mount.components().count())
+        .filter(|v| v.mount.parent().is_some()) // not the system root "/"
+        .and_then(|v| v.label.clone())
+        .unwrap_or_else(|| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+}
+
+/// Does the template use `{dest_name}` (so it differs per destination)?
+pub fn uses_dest_name(template: &str) -> bool {
+    parse_template(template).is_ok_and(|ps| {
+        ps.iter()
+            .any(|p| matches!(p, Piece::Token { name, .. } if name == "dest_name"))
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -221,6 +328,13 @@ impl Tokens {
     }
 
     /// Expands `template` into a relative folder path.
+    /// These tokens plus `{dest_name}` for one destination.
+    pub fn for_dest(&self, name: &str) -> Tokens {
+        let mut t = self.clone();
+        t.values.insert("dest_name".into(), name.to_string());
+        t
+    }
+
     pub fn expand(&self, template: &str) -> Result<PathBuf, String> {
         let mut s = String::new();
         for p in parse_template(template)? {

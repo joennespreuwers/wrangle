@@ -79,7 +79,8 @@ pub(crate) fn copy_pass(ctx: &mut Ctx, dirs: &[PathBuf]) -> Result<(), JobError>
         .filter(|&i| {
             let f = &ctx.data.files[i];
             f.source_error.is_none()
-                && (0..n_dest).any(|d| f.dests[d].state == FdState::Pending && ctx.dest_active(d))
+                && ((0..n_dest).any(|d| f.dests[d].state == FdState::Pending && ctx.dest_active(d))
+                    || needs_hash_only(ctx, i))
         })
         .collect();
     if work.is_empty() {
@@ -111,7 +112,9 @@ pub(crate) fn copy_pass(ctx: &mut Ctx, dirs: &[PathBuf]) -> Result<(), JobError>
                         && !p.unavailable[d].load(Ordering::SeqCst)
                 })
                 .collect();
-            if targets.is_empty() {
+            // Nothing to write, but files already on a destination (merge)
+            // need `H_src` to be checked against: read and hash only.
+            if targets.is_empty() && !needs_hash_only(ctx, idx) {
                 continue 'files;
             }
             let end = read_file(
@@ -293,6 +296,19 @@ fn read_file(
         *done += file_done;
     }
     Ok(end)
+}
+
+/// The source of file `idx` must be read for its hash even though no
+/// destination needs a copy: some destination already holds it (merge) and
+/// waits for `H_src` to compare against.
+fn needs_hash_only(ctx: &Ctx, idx: usize) -> bool {
+    let f = &ctx.data.files[idx];
+    f.source_error.is_none()
+        && f.source_hash.is_none()
+        && f.dests
+            .iter()
+            .enumerate()
+            .any(|(d, fd)| fd.preexisting && fd.state == FdState::Written && ctx.dest_active(d))
 }
 
 fn send(p: &Pipeline, targets: &[usize], m: impl Fn() -> Msg) {

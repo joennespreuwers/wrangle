@@ -287,10 +287,12 @@ fn preflight_refusals_write_nothing() {
         Err(JobError::Preflight(PreflightError::DuplicateDestination(_)))
     ));
 
-    // Target already exists: never merge or overwrite.
+    // Target already exists and the policy is `fail` (merging is covered
+    // in tests/merge.rs): refuse, touch nothing.
     fs::create_dir(f.d2.join("A001")).unwrap();
     fs::write(f.d2.join("A001/keep.txt"), b"precious").unwrap();
-    let s = JobSpec::new(&f.src, vec![f.d1.clone(), f.d2.clone()]);
+    let mut s = JobSpec::new(&f.src, vec![f.d1.clone(), f.d2.clone()]);
+    s.existing = wrangle_core::ExistingFolder::Fail;
     assert!(matches!(
         wrangle_core::run(&s, &mut |_| {}),
         Err(JobError::Preflight(PreflightError::TargetExists(_)))

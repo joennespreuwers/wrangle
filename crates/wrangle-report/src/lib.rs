@@ -236,6 +236,15 @@ pub fn txt(r: &JobReport, m: &Meta) -> String {
             "Card:    SAFE TO FORMAT ({} verified copies with MHL on separate physical drives)",
             s.counted_copies
         );
+        if let Some(who) = &s.unknown_devices_sign_off {
+            for c in &s.counted_on_sign_off {
+                let _ = writeln!(
+                    o,
+                    "           - {c}: the drive reports no identity; counted as a separate \
+                     drive on sign-off by {who}"
+                );
+            }
+        }
     } else {
         let _ = writeln!(o, "Card:    NOT SAFE TO FORMAT");
         for reason in &s.reasons {
@@ -340,6 +349,18 @@ pub fn txt(r: &JobReport, m: &Meta) -> String {
         if !x.devices.is_empty() {
             let devs: Vec<String> = x.devices.iter().map(device).collect();
             let _ = writeln!(o, "      drive: {}", devs.join(" + "));
+        }
+        let present = r
+            .files
+            .iter()
+            .filter(|f| f.destinations.get(d).is_some_and(|d| d.already_present))
+            .count();
+        if present > 0 {
+            let _ = writeln!(
+                o,
+                "      merged into an existing folder: {present} file(s) were already there, \
+                 re-read and compared, not rewritten"
+            );
         }
         if !x.mhl.is_empty() {
             let _ = writeln!(o, "      MHL: {}", x.mhl.join(", "));

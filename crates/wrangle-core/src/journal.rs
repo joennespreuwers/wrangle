@@ -21,7 +21,7 @@ use wrangle_io::SyncMethod;
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 /// Upgrades a version-1 journal (Phase 1 development builds).
 const MIGRATE_1_TO_2: &str = r#"
@@ -34,6 +34,10 @@ ALTER TABLE files ADD COLUMN other_hashes TEXT;
 const MIGRATE_2_TO_3: &str = r#"
 ALTER TABLE destinations ADD COLUMN devices_json TEXT;
 CREATE INDEX IF NOT EXISTS jobs_fingerprint ON jobs(fingerprint);
+"#;
+
+const MIGRATE_3_TO_4: &str = r#"
+ALTER TABLE file_dest ADD COLUMN preexisting INTEGER NOT NULL DEFAULT 0;
 "#;
 
 const SCHEMA: &str = r#"
@@ -87,6 +91,7 @@ CREATE TABLE file_dest (
     hash      TEXT,
     error     TEXT,
     attempts  INTEGER NOT NULL DEFAULT 0,
+    preexisting INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (job_id, file_idx, dest_idx)
 );
 CREATE TABLE events (
@@ -171,6 +176,10 @@ pub struct JobOptions {
     /// Token values (production, camera, reel, …) for reports.
     #[serde(default)]
     pub tokens: std::collections::BTreeMap<String, String>,
+    /// Who signed off on counting drives of unknown identity as separate
+    /// physical devices for SAFE TO FORMAT (initials). `None`: not signed.
+    #[serde(default)]
+    pub unknown_devices_sign_off: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +203,10 @@ pub struct FileDest {
     pub error: Option<String>,
     /// Completed write attempts (a mismatch on readback triggers one re-copy).
     pub attempts: u32,
+    /// The file was already at the destination when the job started (merge
+    /// into an existing folder). Never written or deleted by Wrangle; it
+    /// only counts as verified after an uncached re-hash matches the source.
+    pub preexisting: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -522,7 +535,10 @@ impl Journal {
             if v < 2 {
                 conn.execute_batch(MIGRATE_1_TO_2)?;
             }
-            conn.execute_batch(MIGRATE_2_TO_3)?;
+            if v < 3 {
+                conn.execute_batch(MIGRATE_2_TO_3)?;
+            }
+            conn.execute_batch(MIGRATE_3_TO_4)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if v != SCHEMA_VERSION {
             return Err(conv_err(format!(
@@ -583,7 +599,8 @@ impl Journal {
                  VALUES (?1,?2,?3,?4,?5,?6,?7)",
             )?;
             let mut dstmt = tx.prepare(
-                "INSERT INTO file_dest (job_id, file_idx, dest_idx, state, attempts) VALUES (?1,?2,?3,?4,0)",
+                "INSERT INTO file_dest (job_id, file_idx, dest_idx, state, attempts, preexisting) \
+                 VALUES (?1,?2,?3,?4,0,?5)",
             )?;
             for (i, f) in data.files.iter().enumerate() {
                 let (s, n) = time_to_parts(f.mtime);
@@ -597,7 +614,13 @@ impl Journal {
                     n
                 ])?;
                 for (d, fd) in f.dests.iter().enumerate() {
-                    dstmt.execute(params![j.id, i as i64, d as i64, fd.state.as_str()])?;
+                    dstmt.execute(params![
+                        j.id,
+                        i as i64,
+                        d as i64,
+                        fd.state.as_str(),
+                        fd.preexisting
+                    ])?;
                 }
             }
         }
@@ -722,7 +745,7 @@ impl Journal {
             .collect::<Result<Vec<_>>>()?;
 
         let mut stmt = self.conn.prepare(
-            "SELECT file_idx, dest_idx, state, hash, error, attempts FROM file_dest \
+            "SELECT file_idx, dest_idx, state, hash, error, attempts, preexisting FROM file_dest \
              WHERE job_id = ?1 ORDER BY file_idx, dest_idx",
         )?;
         let rows = stmt.query_map(params![id], |r| {
@@ -733,10 +756,11 @@ impl Journal {
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, i64>(5)?,
+                r.get::<_, bool>(6)?,
             ))
         })?;
         for row in rows {
-            let (fi, di, st, h, e, a) = row?;
+            let (fi, di, st, h, e, a, pre) = row?;
             let f = files
                 .get_mut(fi as usize)
                 .ok_or_else(|| conv_err("file index"))?;
@@ -748,6 +772,7 @@ impl Journal {
                 hash: opt_digest(h)?,
                 error: e,
                 attempts: a as u32,
+                preexisting: pre,
             });
         }
         Ok(Some(JobData { job, dests, files }))
@@ -801,8 +826,8 @@ impl Journal {
         for &d in dests {
             let fd = &f.dests[d];
             tx.execute(
-                "UPDATE file_dest SET state = ?4, hash = ?5, error = ?6, attempts = ?7 \
-                 WHERE job_id = ?1 AND file_idx = ?2 AND dest_idx = ?3",
+                "UPDATE file_dest SET state = ?4, hash = ?5, error = ?6, attempts = ?7, \
+                 preexisting = ?8 WHERE job_id = ?1 AND file_idx = ?2 AND dest_idx = ?3",
                 params![
                     id,
                     idx as i64,
@@ -810,7 +835,8 @@ impl Journal {
                     fd.state.as_str(),
                     fd.hash.as_ref().map(digest_to_str),
                     fd.error,
-                    fd.attempts as i64
+                    fd.attempts as i64,
+                    fd.preexisting
                 ],
             )?;
         }

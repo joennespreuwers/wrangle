@@ -73,6 +73,18 @@ jobs:
             # ascmhl appending re-checks every recorded hash and the chain.
             ascmhl create "$T/$d/A001" -h md5
           done
+          # Merge: the same card offloaded again into the same folder, after a
+          # new clip was shot. Old files are re-hashed (never rewritten), the
+          # new one copied, and the continued history must pass ascmhl.
+          mkdir -p "$T/B001/CLIPS" "$T/D4"
+          head -c 300000 /dev/urandom > "$T/B001/CLIPS/B001C001.MOV"
+          "$W" --journal "$T/j.db" offload "$T/B001" -d "$T/D4" --copies 1
+          head -c 200000 /dev/urandom > "$T/B001/CLIPS/B001C002.MOV"
+          "$W" --journal "$T/j.db" offload "$T/B001" -d "$T/D4" --copies 1
+          ls "$T/D4/B001/ascmhl"
+          ascmhl-debug verify "$T/D4/B001"
+          ascmhl create "$T/D4/B001" -h xxh64
+          "$W" verify "$T/D4/B001"
           # A card that no longer matches its own history must fail (exit 3).
           rm -rf "$T/D3"; mkdir -p "$T/D3"
           printf 'X' | dd of="$T/A001/CLIPS/C002.MOV" bs=1 seek=100 conv=notrunc 2>/dev/null

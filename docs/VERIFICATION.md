@@ -69,6 +69,31 @@ is never "safe". If the whole source disappears (card pulled), the job
 - mtimes, sizes and names are never used as evidence of a good copy. Only
   hashes are.
 
+### Existing destination folders
+
+If `<destination>/<path>/<card>` already exists, the policy decides
+(`--existing`, or `existing` in a preset):
+
+- **merge** (default): copy into it.
+  - A file already at its final name is **not trusted**: it is never written,
+    never deleted, and counts as verified only when an uncached re-hash
+    equals `H_src` (the source is still read and hashed as normal).
+  - If it differs, that copy is FAILED ("a different file … was left
+    untouched"). Wrangle never re-copies over it. Move it away and resume.
+  - Only files that are missing are copied. The free-space check counts only
+    those.
+  - Preflight refuses when the destination has a folder where the card has a
+    file, or the reverse.
+  - The MHL history on the destination is continued: a new generation, with
+    every file listed.
+- **suffix**: copy into `<card>_2` (or the next free number).
+- **fail**: refuse the job.
+
+Limit: a card that carries its own ASC MHL history can't be merged into a
+destination whose copy of that history was extended by an earlier offload.
+The destination's `ascmhl_chain.xml` then differs from the card's, so that
+file fails. Use `--existing suffix` for such re-offloads.
+
 ## 3. ASC MHL and the source's own history
 
 - **Before copying**, Wrangle looks for an `ascmhl/` history on the source
@@ -147,8 +172,14 @@ hardware test rig (plan §8.7).
 - at least N verified copies (default 2, `--copies`) in `dest` or
   `source+dest` mode;
 - on N **distinct physical devices**. Two folders on one drive, or two
-  volumes in one APFS container, count once. Unknown identities count as the
-  same device. A copy on the card's own device does not count.
+  volumes in one APFS container, count once. A copy on the card's own device
+  does not count.
+- Drives that report no identity (some USB bridges, RAID enclosures) count
+  as one device. The exception is when someone signs off with their initials
+  that they are separate (`--unknown-drives-are-separate JS`). The sign-off is
+  stored in the journal, and the report names every copy that counted only
+  because of it. It never overrides a drive that *was* identified as shared,
+  and it never overrides a failure.
 - every file verified on each counted copy, and zero failures anywhere;
 - an MHL generation written on each counted copy;
 - the card re-scanned at the end with an unchanged fingerprint.

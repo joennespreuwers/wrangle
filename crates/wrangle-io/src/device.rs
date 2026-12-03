@@ -150,6 +150,67 @@ pub fn filesystem_type(path: &Path) -> io::Result<FsType> {
 /// True if `a` and `b` share a physical device, or if both contain
 /// [`PhysicalDevice::Unknown`] (unknown identity is never proof of a
 /// distinct device). Two network shares on the same server overlap.
+/// A mounted volume and the names a preset can use for it (plan §4, §5.4:
+/// destinations by volume label or UUID, never by drive letter or mount
+/// point).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Volume {
+    pub mount: std::path::PathBuf,
+    pub label: Option<String>,
+    /// As the OS reports it: macOS DiskArbitration volume UUID, Linux
+    /// `/dev/disk/by-uuid` (filesystem UUID or FAT/exFAT serial), Windows
+    /// volume GUID.
+    pub uuid: Option<String>,
+    pub fs: FsType,
+}
+
+/// Every mounted local volume (network shares are not listed).
+pub fn volumes() -> io::Result<Vec<Volume>> {
+    imp::volumes()
+}
+
+/// Picks the one volume a preset names, by UUID (case-insensitive, braces
+/// ignored) or else by exact label. Errors say why: not mounted, or more
+/// than one volume with that label (use the UUID).
+pub fn find_volume<'a>(
+    vols: &'a [Volume],
+    label: Option<&str>,
+    uuid: Option<&str>,
+) -> Result<&'a Volume, String> {
+    let norm = |u: &str| {
+        u.trim_matches(|c| c == '{' || c == '}')
+            .to_ascii_lowercase()
+    };
+    let hits: Vec<&Volume> = match (uuid, label) {
+        (Some(u), _) => vols
+            .iter()
+            .filter(|v| v.uuid.as_deref().is_some_and(|x| norm(x) == norm(u)))
+            .collect(),
+        (None, Some(l)) => vols
+            .iter()
+            .filter(|v| v.label.as_deref() == Some(l))
+            .collect(),
+        (None, None) => return Err("a volume needs a label or a uuid".into()),
+    };
+    let what = match (uuid, label) {
+        (Some(u), Some(l)) => format!("volume {l:?} (uuid {u})"),
+        (Some(u), None) => format!("volume with uuid {u}"),
+        (None, Some(l)) => format!("volume {l:?}"),
+        (None, None) => unreachable!(),
+    };
+    match hits.as_slice() {
+        [one] => Ok(one),
+        [] => Err(format!("{what} is not mounted")),
+        many => Err(format!(
+            "{what} is ambiguous: mounted at {}. Name it by uuid instead",
+            many.iter()
+                .map(|v| v.mount.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 pub fn same_physical(a: &DeviceSet, b: &DeviceSet) -> bool {
     if a.has_unknown() && b.has_unknown() {
         return true;
@@ -263,6 +324,27 @@ fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
         .collect()
 }
 
+/// udev escapes characters in `/dev/disk/by-label` names as `\xNN`.
+#[cfg(any(target_os = "linux", test))]
+fn unescape_udev(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && b.get(i + 1) == Some(&b'x') && i + 4 <= b.len() {
+            let hex = std::str::from_utf8(&b[i + 2..i + 4]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// mountinfo escapes space, tab, newline and backslash as `\ooo`.
 #[cfg(any(target_os = "linux", test))]
 fn unescape_mountinfo(s: &str) -> String {
@@ -323,6 +405,7 @@ mod imp {
     use std::collections::HashSet;
     use std::ffi::{c_char, c_void, CStr, CString};
     use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
 
     type CFTypeRef = *const c_void;
     type CFIndex = isize;
@@ -589,6 +672,113 @@ mod imp {
         Ok(FsType::from_os_name(&statfs(path)?.fstype))
     }
 
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFUUIDCreateString(alloc: CFTypeRef, uuid: CFTypeRef) -> CFTypeRef;
+        fn CFUUIDGetTypeID() -> usize;
+    }
+
+    #[link(name = "DiskArbitration", kind = "framework")]
+    extern "C" {
+        fn DASessionCreate(alloc: CFTypeRef) -> CFTypeRef;
+        fn DADiskCreateFromBSDName(
+            alloc: CFTypeRef,
+            session: CFTypeRef,
+            name: *const c_char,
+        ) -> CFTypeRef;
+        fn DADiskCopyDescription(disk: CFTypeRef) -> CFTypeRef;
+        static kDADiskDescriptionVolumeNameKey: CFTypeRef;
+        static kDADiskDescriptionVolumeUUIDKey: CFTypeRef;
+    }
+
+    /// (label, uuid) of a mounted volume from DiskArbitration.
+    fn da_names(session: &Cf, bsd: &str) -> (Option<String>, Option<String>) {
+        let Ok(c) = CString::new(bsd) else {
+            return (None, None);
+        };
+        // SAFETY: valid session and C string; the results follow the create
+        // rule and are released by `Cf`; dictionary values are borrowed.
+        unsafe {
+            let disk = Cf(DADiskCreateFromBSDName(
+                std::ptr::null(),
+                session.0,
+                c.as_ptr(),
+            ));
+            if disk.0.is_null() {
+                return (None, None);
+            }
+            let desc = Cf(DADiskCopyDescription(disk.0));
+            if desc.0.is_null() {
+                return (None, None);
+            }
+            let label = cf_string(CFDictionaryGetValue(
+                desc.0,
+                kDADiskDescriptionVolumeNameKey,
+            ));
+            let u = CFDictionaryGetValue(desc.0, kDADiskDescriptionVolumeUUIDKey);
+            let uuid = if !u.is_null() && CFGetTypeID(u) == CFUUIDGetTypeID() {
+                let s = Cf(CFUUIDCreateString(std::ptr::null(), u));
+                cf_string(s.0)
+            } else {
+                None
+            };
+            (label, uuid)
+        }
+    }
+
+    pub fn volumes() -> io::Result<Vec<Volume>> {
+        // SAFETY: a null buffer asks for the count; then a buffer of that
+        // many entries (plus room for new mounts) is filled.
+        let mut list: Vec<libc::statfs> = unsafe {
+            let n = libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT);
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            vec![std::mem::zeroed(); n as usize + 8]
+        };
+        let bytes = (list.len() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
+        // SAFETY: buffer and its size in bytes.
+        let n = unsafe { libc::getfsstat(list.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        list.truncate(n as usize);
+        // SAFETY: plain session creation; released by `Cf`.
+        let session = Cf(unsafe { DASessionCreate(std::ptr::null()) });
+        let mut out = Vec::new();
+        for st in &list {
+            // SAFETY: the kernel NUL-terminates these fields.
+            let s = |a: &[c_char]| {
+                unsafe { CStr::from_ptr(a.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let mount = s(&st.f_mntonname);
+            if mount != "/" && !mount.starts_with("/Volumes/") {
+                continue; // system, VM, preboot volumes
+            }
+            let from = s(&st.f_mntfromname);
+            let Some(bsd) = from.strip_prefix("/dev/") else {
+                continue; // network shares, devfs
+            };
+            let (label, uuid) = if session.0.is_null() {
+                (None, None)
+            } else {
+                da_names(&session, bsd)
+            };
+            let mount = PathBuf::from(mount);
+            let label =
+                label.or_else(|| mount.file_name().map(|n| n.to_string_lossy().into_owned()));
+            out.push(Volume {
+                fs: FsType::from_os_name(&s(&st.f_fstypename)),
+                mount,
+                label,
+                uuid,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn physical_devices(path: &Path) -> io::Result<DeviceSet> {
         let st = statfs(path)?;
         if matches!(st.fstype.as_str(), "smbfs" | "nfs" | "afpfs" | "webdav") {
@@ -656,6 +846,40 @@ mod imp {
 
     pub fn filesystem_type(path: &Path) -> io::Result<FsType> {
         Ok(FsType::from_os_name(&mount_for(path)?.fstype))
+    }
+
+    /// A `/dev/disk/by-label` style folder: canonical device -> name.
+    fn by_dir(dir: &str) -> std::collections::HashMap<PathBuf, String> {
+        let mut map = std::collections::HashMap::new();
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if let Ok(dev) = fs::canonicalize(e.path()) {
+                map.insert(dev, unescape_udev(&e.file_name().to_string_lossy()));
+            }
+        }
+        map
+    }
+
+    pub fn volumes() -> io::Result<Vec<Volume>> {
+        let text = fs::read_to_string("/proc/self/mountinfo")?;
+        let labels = by_dir("/dev/disk/by-label");
+        let uuids = by_dir("/dev/disk/by-uuid");
+        let mut out: Vec<Volume> = Vec::new();
+        for m in parse_mountinfo(&text) {
+            if !m.source.starts_with("/dev/") || m.source.starts_with("/dev/loop") {
+                continue;
+            }
+            let dev = fs::canonicalize(&m.source).unwrap_or_else(|_| PathBuf::from(&m.source));
+            let v = Volume {
+                mount: PathBuf::from(&m.mount_point),
+                label: labels.get(&dev).cloned(),
+                uuid: uuids.get(&dev).cloned(),
+                fs: FsType::from_os_name(&m.fstype),
+            };
+            // A later mount on the same point hides the earlier one.
+            out.retain(|x| x.mount != v.mount);
+            out.push(v);
+        }
+        Ok(out)
     }
 
     fn read_trim(p: impl AsRef<Path>) -> Option<String> {
@@ -768,8 +992,8 @@ mod imp {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetDriveTypeW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
-        GetVolumePathNameW, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        CreateFileW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
+        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, FILE_SHARE_READ, FILE_SHARE_WRITE,
         IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Ioctl::{
@@ -925,6 +1149,59 @@ mod imp {
         Ok(FsType::from_os_name(&from_wide(&name)))
     }
 
+    pub fn volumes() -> io::Result<Vec<Volume>> {
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: output buffer and its length in characters.
+        let n = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) };
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        buf.truncate(n as usize);
+        let mut out = Vec::new();
+        for root in buf.split(|&c| c == 0).filter(|r| !r.is_empty()) {
+            let mut root: Vec<u16> = root.to_vec();
+            root.push(0);
+            // SAFETY: NUL-terminated root such as `C:\`.
+            if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_REMOTE {
+                continue;
+            }
+            let (mut label, mut fsname) = (vec![0u16; 261], vec![0u16; 64]);
+            // SAFETY: valid root and output buffers; other outs null.
+            let ok = unsafe {
+                GetVolumeInformationW(
+                    root.as_ptr(),
+                    label.as_mut_ptr(),
+                    label.len() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    fsname.as_mut_ptr(),
+                    fsname.len() as u32,
+                )
+            };
+            if ok == 0 {
+                continue; // empty card reader slot, unformatted volume
+            }
+            let mut guid = vec![0u16; 64];
+            // SAFETY: valid root and output buffer.
+            let got =
+                unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), guid.as_mut_ptr(), 64) };
+            let uuid = (got != 0).then(|| from_wide(&guid)).and_then(|g| {
+                let start = g.find('{')?;
+                let end = g.find('}')?;
+                Some(g[start + 1..end].to_string())
+            });
+            let label = from_wide(&label);
+            out.push(Volume {
+                mount: std::path::PathBuf::from(from_wide(&root)),
+                label: (!label.is_empty()).then_some(label),
+                uuid,
+                fs: FsType::from_os_name(&from_wide(&fsname)),
+            });
+        }
+        Ok(out)
+    }
+
     fn disk_numbers(path: &Path) -> io::Result<Vec<u32>> {
         let root = volume_root(path)?;
         let mut guid = vec![0u16; 64];
@@ -1056,11 +1333,63 @@ mod imp {
         std::fs::metadata(path)?;
         Ok(FsType::Other("unknown".into()))
     }
+
+    pub fn volumes() -> io::Result<Vec<Volume>> {
+        Ok(Vec::new())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn vol(mount: &str, label: Option<&str>, uuid: Option<&str>) -> Volume {
+        Volume {
+            mount: mount.into(),
+            label: label.map(String::from),
+            uuid: uuid.map(String::from),
+            fs: FsType::Exfat,
+        }
+    }
+
+    #[test]
+    fn find_volume_by_label_and_uuid() {
+        let v = vec![
+            vol("/Volumes/SHUTTLE_1", Some("SHUTTLE_1"), Some("AAAA-1111")),
+            vol("/Volumes/SHUTTLE_1 1", Some("SHUTTLE_1"), Some("BBBB-2222")),
+            vol(
+                "/Volumes/RAID",
+                Some("RAID"),
+                Some("{C0FFEE00-0000-0000-0000-000000000001}"),
+            ),
+        ];
+        assert_eq!(
+            find_volume(&v, Some("RAID"), None).unwrap().mount,
+            PathBuf::from("/Volumes/RAID")
+        );
+        let e = find_volume(&v, Some("SHUTTLE_1"), None).unwrap_err();
+        assert!(e.contains("ambiguous") && e.contains("uuid"), "{e}");
+        assert_eq!(
+            find_volume(&v, Some("SHUTTLE_1"), Some("bbbb-2222"))
+                .unwrap()
+                .mount,
+            PathBuf::from("/Volumes/SHUTTLE_1 1")
+        );
+        assert!(find_volume(&v, None, Some("c0ffee00-0000-0000-0000-000000000001")).is_ok());
+        assert!(find_volume(&v, Some("NOPE"), None)
+            .unwrap_err()
+            .contains("not mounted"));
+        // A uuid wins over a label: a renamed drive is still found.
+        assert!(find_volume(&v, Some("OLD_NAME"), Some("AAAA-1111")).is_ok());
+    }
+
+    #[test]
+    fn udev_labels_are_unescaped() {
+        assert_eq!(unescape_udev(r"DAY\x2003"), "DAY 03");
+        assert_eq!(unescape_udev(r"A\x2fB"), "A/B");
+        assert_eq!(unescape_udev(r"plain\x"), r"plain\x");
+    }
 
     fn disk(id: &str, name: &str) -> PhysicalDevice {
         PhysicalDevice::Disk {

@@ -67,6 +67,9 @@ enum Cmd {
         /// The folder that contains `ascmhl/`.
         path: PathBuf,
     },
+    /// List mounted volumes with their labels and UUIDs, for naming
+    /// destinations in a preset by drive rather than by path.
+    Volumes,
     /// List recent jobs and their state.
     Status {
         #[arg(short = 'n', long, default_value_t = 20)]
@@ -102,7 +105,46 @@ fn main() -> ExitCode {
         Cmd::Bench(args) => bench::bench(args, cli.json),
         Cmd::Status { limit } => status(&journal, limit, cli.json),
         Cmd::Verify { path } => verify(&path, cli.json),
+        Cmd::Volumes => volumes(cli.json),
     }
+}
+
+fn volumes(json: bool) -> ExitCode {
+    let vols = match wrangle_io::volumes() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("cannot list volumes: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&vols).expect("json"));
+        return ExitCode::SUCCESS;
+    }
+    let w = vols
+        .iter()
+        .map(|v| v.label.as_deref().unwrap_or("-").chars().count())
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    println!("{:<w$}  {:<38}  {:<8}  MOUNTED AT", "LABEL", "UUID", "FS");
+    for v in &vols {
+        let fs = serde_json::to_value(&v.fs)
+            .ok()
+            .and_then(|x| x.as_str().map(String::from))
+            .unwrap_or_else(|| format!("{:?}", v.fs));
+        println!(
+            "{:<w$}  {:<38}  {:<8}  {}",
+            v.label.as_deref().unwrap_or("-"),
+            v.uuid.as_deref().unwrap_or("-"),
+            fs,
+            v.mount.display()
+        );
+    }
+    println!(
+        "\nIn a preset: destinations = [{{ volume = \"LABEL\" }}, {{ uuid = \"UUID\", path = \"Offloads\" }}]"
+    );
+    ExitCode::SUCCESS
 }
 
 fn verify(path: &std::path::Path, json: bool) -> ExitCode {
@@ -402,6 +444,17 @@ pub(crate) fn print_summary(report: &JobReport) {
             d.failed_files,
             d.sync_method
         );
+        let present = report
+            .files
+            .iter()
+            .filter(|f| f.destinations[i].already_present)
+            .count();
+        if present > 0 {
+            let _ = writeln!(
+                out,
+                "          merged: {present} file(s) were already there and were re-read, not rewritten"
+            );
+        }
         if !d.mhl.is_empty() {
             let _ = writeln!(out, "          MHL: {}", d.mhl.join(", "));
         }
@@ -455,6 +508,14 @@ pub(crate) fn print_summary(report: &JobReport) {
             "\nSAFE TO FORMAT: {} verified copies with MHL on separate physical drives.",
             s.counted_copies
         );
+        if let Some(who) = &s.unknown_devices_sign_off {
+            for c in &s.counted_on_sign_off {
+                let _ = writeln!(
+                    out,
+                    "  - {c}: drive reports no identity; counted as separate on sign-off by {who}"
+                );
+            }
+        }
     } else {
         let _ = writeln!(out, "\nNOT SAFE TO FORMAT:");
         for r in &s.reasons {

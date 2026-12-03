@@ -12,7 +12,8 @@ mod device;
 
 pub use buf::{AlignedBuf, BufPool, PooledBuf, ALIGN};
 pub use device::{
-    filesystem_type, physical_devices, same_physical, DeviceSet, FsType, PhysicalDevice,
+    filesystem_type, find_volume, physical_devices, same_physical, volumes, DeviceSet, FsType,
+    PhysicalDevice, Volume,
 };
 
 use serde::Serialize;

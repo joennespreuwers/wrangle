@@ -326,6 +326,7 @@ pub fn start(
                 legacy_mhl: spec.legacy_mhl,
                 subfolder: spec.subfolder.clone(),
                 tokens: spec.tokens.clone(),
+                unknown_devices_sign_off: spec.unknown_devices_sign_off.clone(),
             },
         },
         dests: plan
@@ -344,7 +345,8 @@ pub fn start(
         files: scan
             .files
             .iter()
-            .map(|f| FileRow {
+            .enumerate()
+            .map(|(i, f)| FileRow {
                 rel: f.rel.clone(),
                 size: f.size,
                 mtime: f.mtime,
@@ -352,15 +354,24 @@ pub fn start(
                 source_verify_hash: None,
                 source_error: None,
                 other_hashes: Vec::new(),
-                dests: vec![
-                    FileDest {
-                        state: FdState::Pending,
-                        hash: None,
-                        error: None,
-                        attempts: 0,
-                    };
-                    n_dest
-                ],
+                dests: (0..n_dest)
+                    .map(|d| {
+                        // Already on the destination (merge): never written,
+                        // only re-hashed. `written` = waiting for that check.
+                        let pre = plan.preexisting[d].get(i).copied().unwrap_or(false);
+                        FileDest {
+                            state: if pre {
+                                FdState::Written
+                            } else {
+                                FdState::Pending
+                            },
+                            hash: None,
+                            error: None,
+                            attempts: 0,
+                            preexisting: pre,
+                        }
+                    })
+                    .collect(),
             })
             .collect(),
     };
@@ -383,13 +394,20 @@ pub fn start(
         warnings: Vec::new(),
     };
 
-    // Fresh destination roots (preflight checked they don't exist) and the
-    // full folder tree, including empty folders.
+    // Destination roots (new, unless merging into an existing one, as
+    // preflight decided) and the full folder tree, including empty folders.
     for d in 0..n_dest {
         let root = ctx.data.dests[d].root.clone();
         let parent = root.parent().map(Path::to_path_buf).unwrap_or_default();
+        let merging = !plan.preexisting[d].is_empty();
         let res = std::fs::create_dir_all(&parent)
-            .and_then(|_| std::fs::create_dir(&root))
+            .and_then(|_| {
+                if merging {
+                    std::fs::create_dir_all(&root)
+                } else {
+                    std::fs::create_dir(&root)
+                }
+            })
             .and_then(|_| {
                 scan.dirs
                     .iter()
@@ -516,15 +534,32 @@ pub(crate) fn device_label(d: &wrangle_io::PhysicalDevice) -> String {
 }
 
 /// Brings one destination's journal state in line with what is on disk after
-/// a crash. The job root was created fresh by this job, so every file under
-/// it is ours.
-// TODO(step 6): merge mode must not delete pre-existing files.
+/// a crash. Files the journal has as `pending`/`writing` and that exist were
+/// renamed into place by this job (the rename never replaces), so they are
+/// ours. Files that were there before the job (merge) are never touched.
 fn reconcile_dest(ctx: &mut Ctx, d: usize) -> Result<(), JobError> {
     let root = ctx.data.dests[d].root.clone();
     for i in 0..ctx.data.files.len() {
         let final_path = root.join(&ctx.data.files[i].rel);
         let exists = final_path.symlink_metadata().is_ok();
         let fd = &mut ctx.data.files[i].dests[d];
+        if fd.preexisting {
+            // Gone since the job started (or moved away after it failed as
+            // a different file): copy it like any other file.
+            if !exists
+                && matches!(
+                    fd.state,
+                    FdState::Written | FdState::Verified | FdState::Failed
+                )
+            {
+                fd.error = None;
+                fd.state = FdState::Pending;
+                fd.hash = None;
+                fd.preexisting = false;
+                ctx.save_file(i, &[d])?;
+            }
+            continue;
+        }
         let changed = match fd.state {
             // Interrupted mid-write; may have been renamed just before the
             // crash without the journal knowing. Start over.
@@ -705,6 +740,7 @@ fn report(ctx: &Ctx, scan: &Scan, mut warnings: Vec<Warning>) -> JobReport {
                         FdState::Failed => DestStatus::Failed(fd.error.clone().unwrap_or_default()),
                     },
                     hash: fd.hash.clone(),
+                    already_present: fd.preexisting,
                 })
                 .collect(),
         })
