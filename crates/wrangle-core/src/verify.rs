@@ -111,7 +111,7 @@ pub(crate) fn verify_pass(ctx: &mut Ctx) -> Result<(), JobError> {
         let (done, stop, tx) = (Arc::clone(&done), Arc::clone(&stop), tx.clone());
         let io = Arc::clone(&ctx.opts.io);
         let (algo, chunk, backoff) = (
-            ctx.data.job.algo,
+            ctx.data.job.algo(),
             ctx.data.job.chunk_size,
             ctx.opts.retry_backoff,
         );

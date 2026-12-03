@@ -54,3 +54,25 @@ jobs:
         run: cargo build -p wrangle-mhl --example mhl_interop
       - name: Interop checks against ascmhl
         run: bash crates/wrangle-mhl/scripts/interop.sh target/debug/examples/mhl_interop "$RUNNER_TEMP/xsd"
+      - name: End to end (card sealed by ascmhl -> wrangle offload -> ascmhl verify)
+        run: |
+          set -euo pipefail
+          cargo build -p wrangle
+          W="$PWD/target/debug/wrangle"
+          T="$RUNNER_TEMP/e2e"
+          rm -rf "$T"; mkdir -p "$T/A001/CLIPS" "$T/D1" "$T/D2"
+          for i in 1 2 3; do head -c $((200000 * i)) /dev/urandom > "$T/A001/CLIPS/C00$i.MOV"; done
+          # The card arrives with an MD5 history; wrangle must check it and continue it.
+          ascmhl create -h md5 "$T/A001"
+          "$W" --journal "$T/j.db" offload "$T/A001" -d "$T/D1" -d "$T/D2" --legacy-mhl --copies 1
+          for d in D1 D2; do
+            ascmhl verify "$T/$d/A001"
+            "$W" verify "$T/$d/A001"
+            ascmhl info "$T/$d/A001" | tee "$T/info.txt"
+            grep -q "transfer" "$T/info.txt" || { echo "no transfer generation"; exit 1; }
+          done
+          # A card that no longer matches its own history must fail (exit 3).
+          rm -rf "$T/D3"; mkdir -p "$T/D3"
+          printf 'X' | dd of="$T/A001/CLIPS/C002.MOV" bs=1 seek=100 conv=notrunc 2>/dev/null
+          set +e; "$W" --journal "$T/j.db" offload "$T/A001" -d "$T/D3" --copies 1; rc=$?; set -e
+          test "$rc" = 3 || { echo "expected exit 3, got $rc"; exit 1; }

@@ -9,7 +9,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
-use wrangle_io::{AlignedBuf, CacheBypass, SyncMethod};
+use wrangle_io::{AlignedBuf, CacheBypass, DeviceSet, FsType, SyncMethod};
 
 /// An open source or destination file being read uncached.
 pub trait ReadFile: Send {
@@ -33,6 +33,15 @@ pub trait Io: Send + Sync {
     fn create_new(&self, path: &Path) -> io::Result<Box<dyn WriteFile>>;
     fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
+    /// The physical devices behind `path` (plan §3.7). Tests override this
+    /// to simulate separate drives.
+    fn devices(&self, path: &Path) -> io::Result<DeviceSet> {
+        wrangle_io::physical_devices(path)
+    }
+    /// The filesystem holding `path` (name rules, FAT32 size limit).
+    fn filesystem(&self, path: &Path) -> io::Result<FsType> {
+        wrangle_io::filesystem_type(path)
+    }
 }
 
 pub type SharedIo = Arc<dyn Io>;

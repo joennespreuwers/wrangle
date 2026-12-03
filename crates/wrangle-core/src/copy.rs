@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
-use wrangle_hash::{Digest, HashAlgo};
+use wrangle_hash::{Digest, HashAlgo, MultiHasher};
 use wrangle_io::{BufPool, PooledBuf, SyncMethod};
 
 const CHANNEL_DEPTH: usize = 4;
@@ -53,7 +53,8 @@ enum WriteResult {
 struct InFlight {
     targets: Vec<usize>,
     results: Vec<(usize, WriteResult)>,
-    hash: Option<Option<Digest>>,
+    /// All algorithms of the job, the verification one first.
+    hash: Option<Option<Vec<Digest>>>,
 }
 
 impl InFlight {
@@ -66,7 +67,7 @@ struct Pipeline {
     senders: Vec<Option<Sender<Msg>>>,
     hasher: Option<Sender<Msg>>,
     res_rx: Receiver<(usize, usize, WriteResult)>,
-    hash_rx: Receiver<(usize, Option<Digest>)>,
+    hash_rx: Receiver<(usize, Option<Vec<Digest>>)>,
     handles: Vec<std::thread::JoinHandle<()>>,
     unavailable: Arc<Vec<AtomicBool>>,
     inflight: BTreeMap<usize, InFlight>,
@@ -345,7 +346,7 @@ fn take_result(p: &mut Pipeline, (idx, d, r): (usize, usize, WriteResult)) {
         .push((d, r));
 }
 
-fn take_hash(p: &mut Pipeline, (idx, h): (usize, Option<Digest>)) {
+fn take_hash(p: &mut Pipeline, (idx, h): (usize, Option<Vec<Digest>>)) {
     p.inflight
         .get_mut(&idx)
         .expect("hash for an in-flight file")
@@ -399,7 +400,8 @@ fn absorb_until(ctx: &mut Ctx, p: &mut Pipeline, idx: usize) -> Result<(), JobEr
 }
 
 fn settle(ctx: &mut Ctx, idx: usize, f: InFlight) -> Result<(), JobError> {
-    let hash = f.hash.expect("complete");
+    let hashes = f.hash.expect("complete");
+    let hash = hashes.as_ref().map(|v| v[0].clone());
     let path = ctx.data.files[idx].rel.to_string_lossy().into_owned();
     let mut unstable = false;
     if let Some(h) = &hash {
@@ -421,7 +423,22 @@ fn settle(ctx: &mut Ctx, idx: usize, f: InFlight) -> Result<(), JobError> {
                 ctx.data.files[idx].source_error = Some(reason);
             }
             Some(_) => {}
-            None => ctx.data.files[idx].source_hash = Some(h.clone()),
+            None => {
+                let all = hashes.as_ref().expect("same as hash");
+                ctx.data.files[idx].source_hash = Some(h.clone());
+                ctx.data.files[idx].other_hashes = all[1..].to_vec();
+                // MHL awareness (plan §3.3): the copy-stream hashes must
+                // match every hash the card's own MHL history recorded.
+                if let Some(reason) = ctx.check_source_history(idx) {
+                    unstable = true;
+                    ctx.emit(Event::FileFailed {
+                        path: path.clone(),
+                        destination: None,
+                        reason: reason.clone(),
+                    });
+                    ctx.data.files[idx].source_error = Some(reason);
+                }
+            }
         }
     }
 
@@ -434,7 +451,7 @@ fn settle(ctx: &mut Ctx, idx: usize, f: InFlight) -> Result<(), JobError> {
                 fd.attempts += 1;
                 if unstable {
                     fd.state = FdState::Failed;
-                    fd.error = Some("written from an unstable source read".into());
+                    fd.error = Some("source failed its checks; this copy is not trusted".into());
                 } else {
                     fd.state = FdState::Written;
                     fd.error = None;
@@ -515,11 +532,11 @@ fn spawn(ctx: &Ctx) -> Pipeline {
         );
     }
     let (htx, hrx) = bounded::<Msg>(CHANNEL_DEPTH);
-    let algo = ctx.data.job.algo;
+    let algos = ctx.data.job.algos.clone();
     handles.push(
         std::thread::Builder::new()
             .name("hasher".into())
-            .spawn(move || hasher(algo, hrx, hash_tx))
+            .spawn(move || hasher(&algos, hrx, hash_tx))
             .expect("spawn hasher"),
     );
     Pipeline {
@@ -533,19 +550,31 @@ fn spawn(ctx: &Ctx) -> Pipeline {
     }
 }
 
-fn hasher(algo: HashAlgo, rx: Receiver<Msg>, out: Sender<(usize, Option<Digest>)>) {
-    let mut cur: Option<(usize, wrangle_hash::Hasher)> = None;
+/// One thread per algorithm when there are several (plan §3.2).
+fn hasher(algos: &[HashAlgo], rx: Receiver<Msg>, out: Sender<(usize, Option<Vec<Digest>>)>) {
+    let mut mh = if algos.len() > 1 {
+        MultiHasher::threaded(algos, CHANNEL_DEPTH)
+    } else {
+        MultiHasher::new(algos)
+    };
+    let mut cur: Option<usize> = None;
     for m in rx {
         match m {
-            Msg::Begin(i) => cur = Some((i, algo.hasher())),
+            Msg::Begin(i) => {
+                if cur.is_some() {
+                    mh.finish(); // reset after an unfinished file
+                }
+                cur = Some(i);
+            }
             Msg::Data(b) => {
-                if let Some((_, h)) = cur.as_mut() {
-                    h.update(&b);
+                if cur.is_some() {
+                    mh.update_shared(b);
                 }
             }
             Msg::End(ok) => {
-                if let Some((i, h)) = cur.take() {
-                    let _ = out.send((i, ok.then(|| h.finish())));
+                if let Some(i) = cur.take() {
+                    let digests = mh.finish();
+                    let _ = out.send((i, ok.then_some(digests)));
                 }
             }
         }

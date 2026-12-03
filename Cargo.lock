@@ -1389,6 +1389,7 @@ dependencies = [
  "unicode-normalization",
  "wrangle-hash",
  "wrangle-io",
+ "wrangle-mhl",
 ]
 
 [[package]]

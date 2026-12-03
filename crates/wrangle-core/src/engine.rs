@@ -1,16 +1,19 @@
 //! Job orchestration: start, resume, and the copy → verify rounds.
 
 use crate::journal::{
-    self, DestRow, DestState, FdState, FileDest, FileRow, JobData, JobPhase, JobRow, Journal,
+    self, DestRow, DestState, FdState, FileDest, FileRow, JobData, JobOptions, JobPhase, JobRow,
+    Journal,
 };
+use crate::mhl::SourceHistory;
 use crate::preflight::{self, PreflightError, Warning};
 use crate::scan::{self, Scan};
 use crate::{
-    copy, verify, DestFile, DestStatus, DestinationResult, DestinationState, Event, FileResult,
-    JobError, JobReport, JobSpec, Outcome, RunOptions, Stage, Timings, VerifyMode,
+    copy, safe, verify, DestFile, DestStatus, DestinationResult, DestinationState, Event,
+    FileResult, JobError, JobReport, JobSpec, Outcome, RunOptions, Stage, Timings, VerifyMode,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use wrangle_hash::HashAlgo;
 use wrangle_io::CacheBypass;
 
 /// At most this many copy → verify rounds. A readback mismatch triggers one
@@ -31,9 +34,28 @@ pub(crate) struct Ctx<'a> {
     pub bypass: Vec<CacheBypass>,
     pub copy_time: Duration,
     pub verify_time: Duration,
+    /// The card's own MHL histories (MHL awareness).
+    pub source_history: SourceHistory,
+    /// Warnings raised after preflight (MHL, devices).
+    pub warnings: Vec<Warning>,
 }
 
 impl<'a> Ctx<'a> {
+    /// Checks file `idx`'s copy-stream hashes against the card's MHL
+    /// history. Returns the problem, if any.
+    pub fn check_source_history(&self, idx: usize) -> Option<String> {
+        let f = &self.data.files[idx];
+        let primary = f.source_hash.as_ref()?;
+        let mut digests = vec![primary];
+        digests.extend(f.other_hashes.iter());
+        self.source_history.check(idx, f.size, &digests)
+    }
+
+    pub fn warn(&mut self, w: Warning) {
+        self.emit(Event::Warning { warning: w.clone() });
+        self.warnings.push(w);
+    }
+
     pub fn id(&self) -> String {
         self.data.job.id.clone()
     }
@@ -145,7 +167,46 @@ pub fn start(
     on_event(&Event::Stage {
         stage: Stage::Preflight,
     });
-    let plan = preflight::preflight(spec, &scan, total)?;
+    let mut plan = preflight::preflight(spec, &scan, total, &*opts.io)?;
+
+    // MHL awareness: read the card's own histories before anything else.
+    let source_history =
+        SourceHistory::load(&spec.source, &scan).map_err(PreflightError::SourceHistory)?;
+    let mut algos: Vec<HashAlgo> = Vec::new();
+    for a in &spec.algos {
+        if !algos.contains(a) {
+            algos.push(*a);
+        }
+    }
+    if algos.is_empty() {
+        algos.push(HashAlgo::Xxh64);
+    }
+    let mut added = Vec::new();
+    for a in source_history.needed_algos() {
+        if !algos.contains(&a) {
+            algos.push(a);
+            added.push(a.name().to_string());
+        }
+    }
+    if spec.legacy_mhl
+        && !algos
+            .iter()
+            .any(|a| wrangle_mhl::legacy::legacy_tag(a.name()).is_some())
+    {
+        algos.push(HashAlgo::Md5);
+    }
+    if !source_history.roots.is_empty() {
+        plan.warnings.push(Warning::SourceHistory {
+            folders: source_history.roots.iter().map(|r| show_rel(r)).collect(),
+            added_algos: added,
+        });
+    }
+    if !source_history.missing.is_empty() {
+        plan.warnings.push(Warning::MissingFromHistory {
+            count: source_history.missing.len(),
+            examples: source_history.missing.iter().take(10).cloned().collect(),
+        });
+    }
     for w in &plan.warnings {
         on_event(&Event::Warning { warning: w.clone() });
     }
@@ -157,13 +218,17 @@ pub fn start(
             created: SystemTime::now(),
             source: std::fs::canonicalize(&spec.source).unwrap_or_else(|_| spec.source.clone()),
             mode: spec.mode,
-            algo: spec.algo,
+            algos,
             chunk_size: spec.chunk_size,
             buffers: spec.buffers,
             ignore: spec.ignore.clone(),
             fingerprint: scan::fingerprint(&scan.files),
             phase: JobPhase::Running,
             reason: None,
+            options: JobOptions {
+                min_copies: spec.min_copies,
+                legacy_mhl: spec.legacy_mhl,
+            },
         },
         dests: plan
             .roots
@@ -174,6 +239,7 @@ pub fn start(
                 state: DestState::Active,
                 reason: None,
                 sync_method: None,
+                mhl: Vec::new(),
             })
             .collect(),
         files: scan
@@ -186,6 +252,7 @@ pub fn start(
                 source_hash: None,
                 source_verify_hash: None,
                 source_error: None,
+                other_hashes: Vec::new(),
                 dests: vec![
                     FileDest {
                         state: FdState::Pending,
@@ -213,6 +280,8 @@ pub fn start(
         bypass: Vec::new(),
         copy_time: Duration::ZERO,
         verify_time: Duration::ZERO,
+        source_history,
+        warnings: Vec::new(),
     };
 
     // Fresh destination roots (preflight checked they don't exist) and the
@@ -266,6 +335,8 @@ pub fn resume(
         bytes: total,
         ignored: scan.ignored.len(),
     });
+    let source_history =
+        SourceHistory::load(&data.job.source, &scan).map_err(JobError::CannotResume)?;
     on_event(&Event::Job {
         job_id: data.job.id.clone(),
         resumed: true,
@@ -280,6 +351,8 @@ pub fn resume(
         bypass: Vec::new(),
         copy_time: Duration::ZERO,
         verify_time: Duration::ZERO,
+        source_history,
+        warnings: Vec::new(),
     };
     ctx.log("resume", "")?;
 
@@ -395,6 +468,9 @@ fn drive(ctx: &mut Ctx, scan: &Scan) -> Result<(), JobError> {
         }
     }
     verify::flag_all_destination_mismatches(ctx)?;
+    if ctx.stop.is_none() && ctx.data.job.mode != VerifyMode::Inline {
+        write_mhls(ctx)?;
+    }
 
     let (phase, reason) = match &ctx.stop {
         Some(StopReason::Paused(r)) => (JobPhase::Paused, Some(r.clone())),
@@ -414,8 +490,61 @@ fn drive(ctx: &mut Ctx, scan: &Scan) -> Result<(), JobError> {
     Ok(())
 }
 
-fn report(ctx: &Ctx, scan: &Scan, warnings: Vec<Warning>) -> JobReport {
+fn show_rel(r: &Path) -> String {
+    if r.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        r.to_string_lossy().replace('\\', "/")
+    }
+}
+
+/// Writes the MHL files on every complete destination that has none yet.
+fn write_mhls(ctx: &mut Ctx) -> Result<(), JobError> {
+    for d in 0..ctx.data.dests.len() {
+        let complete = ctx.dest_active(d)
+            && ctx.data.dests[d].mhl.is_empty()
+            && ctx
+                .data
+                .files
+                .iter()
+                .all(|f| f.dests[d].state == FdState::Verified && f.source_error.is_none());
+        if !complete {
+            continue;
+        }
+        match crate::mhl::write_destination(ctx, d) {
+            Ok(files) => {
+                ctx.log("mhl", &format!("{d}: {}", files.join(", ")))?;
+                ctx.data.dests[d].mhl = files;
+                ctx.save_dest(d)?;
+            }
+            Err(reason) => {
+                ctx.log("mhl_failed", &format!("{d}: {reason}"))?;
+                ctx.warn(Warning::MhlNotWritten {
+                    destination: d,
+                    reason,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn report(ctx: &Ctx, scan: &Scan, mut warnings: Vec<Warning>) -> JobReport {
+    warnings.extend(ctx.warnings.iter().cloned());
     let data = &ctx.data;
+    let io = &ctx.opts.io;
+    let source_devices = io.devices(&data.job.source).ok();
+    let devices: Vec<Option<wrangle_io::DeviceSet>> = data
+        .dests
+        .iter()
+        .map(|d| io.devices(&d.root).ok())
+        .collect();
+    let unchanged = match scan::scan(&data.job.source, &data.job.ignore) {
+        Ok(now) if scan::fingerprint(&now.files) == data.job.fingerprint => Ok(()),
+        Ok(_) => Err("the source changed since it was scanned".to_string()),
+        Err(e) => Err(format!("the source can no longer be read: {e}")),
+    };
+    let safe_to_format = safe::evaluate(ctx, source_devices.as_ref(), &devices, unchanged);
     let mode = data.job.mode;
     let files: Vec<FileResult> = data
         .files
@@ -425,6 +554,7 @@ fn report(ctx: &Ctx, scan: &Scan, warnings: Vec<Warning>) -> JobReport {
             size: f.size,
             source_hash: f.source_hash.clone(),
             source_verify_hash: f.source_verify_hash.clone(),
+            other_hashes: f.other_hashes.clone(),
             source_error: f.source_error.clone(),
             destinations: f
                 .dests
@@ -455,6 +585,11 @@ fn report(ctx: &Ctx, scan: &Scan, warnings: Vec<Warning>) -> JobReport {
             },
             reason: row.reason.clone(),
             sync_method: row.sync_method,
+            mhl: row.mhl.clone(),
+            devices: devices[d]
+                .as_ref()
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default(),
             bytes_written: data
                 .files
                 .iter()
@@ -502,8 +637,15 @@ fn report(ctx: &Ctx, scan: &Scan, warnings: Vec<Warning>) -> JobReport {
         wrangle_version: env!("CARGO_PKG_VERSION"),
         source: data.job.source.clone(),
         mode,
-        algo: data.job.algo,
+        algos: data.job.algos.clone(),
         outcome,
+        safe_to_format,
+        source_histories: ctx
+            .source_history
+            .roots
+            .iter()
+            .map(|r| show_rel(r))
+            .collect(),
         reason: data.job.reason.clone(),
         total_bytes: data.files.iter().map(|f| f.size).sum(),
         files,

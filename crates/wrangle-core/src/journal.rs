@@ -21,7 +21,14 @@ use wrangle_io::SyncMethod;
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
+
+/// Upgrades a version-1 journal (Phase 1 development builds).
+const MIGRATE_1_TO_2: &str = r#"
+ALTER TABLE jobs ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE destinations ADD COLUMN mhl TEXT;
+ALTER TABLE files ADD COLUMN other_hashes TEXT;
+"#;
 
 const SCHEMA: &str = r#"
 CREATE TABLE jobs (
@@ -36,7 +43,8 @@ CREATE TABLE jobs (
     ignore_json   TEXT NOT NULL,
     fingerprint   TEXT NOT NULL,
     phase         TEXT NOT NULL,
-    reason        TEXT
+    reason        TEXT,
+    options_json  TEXT NOT NULL DEFAULT '{}'
 );
 CREATE TABLE destinations (
     job_id      TEXT NOT NULL REFERENCES jobs(id),
@@ -47,6 +55,7 @@ CREATE TABLE destinations (
     state       TEXT NOT NULL,
     reason      TEXT,
     sync_method TEXT,
+    mhl         TEXT,
     PRIMARY KEY (job_id, idx)
 );
 CREATE TABLE files (
@@ -60,6 +69,7 @@ CREATE TABLE files (
     source_hash   TEXT,
     source_verify_hash TEXT,
     source_error  TEXT,
+    other_hashes  TEXT,
     PRIMARY KEY (job_id, idx)
 );
 CREATE TABLE file_dest (
@@ -119,13 +129,34 @@ pub struct JobRow {
     pub created: SystemTime,
     pub source: PathBuf,
     pub mode: VerifyMode,
-    pub algo: HashAlgo,
+    /// Hash algorithms computed from the copy stream; the first one is
+    /// used for verification.
+    pub algos: Vec<HashAlgo>,
     pub chunk_size: usize,
     pub buffers: usize,
     pub ignore: Vec<String>,
     pub fingerprint: String,
     pub phase: JobPhase,
     pub reason: Option<String>,
+    pub options: JobOptions,
+}
+
+impl JobRow {
+    /// The verification algorithm.
+    pub fn algo(&self) -> HashAlgo {
+        self.algos[0]
+    }
+}
+
+/// Job settings that don't need their own column.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct JobOptions {
+    /// Verified copies on distinct physical devices needed for SAFE TO FORMAT.
+    #[serde(default)]
+    pub min_copies: usize,
+    /// Also write a legacy MHL 1.1 file on each destination.
+    #[serde(default)]
+    pub legacy_mhl: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +166,8 @@ pub struct DestRow {
     pub state: DestState,
     pub reason: Option<String>,
     pub sync_method: Option<SyncMethod>,
+    /// MHL files written for this destination, relative to its root.
+    pub mhl: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +187,8 @@ pub struct FileRow {
     pub source_hash: Option<Digest>,
     pub source_verify_hash: Option<Digest>,
     pub source_error: Option<String>,
+    /// Hashes in the job's other algorithms, from the same copy stream.
+    pub other_hashes: Vec<Digest>,
     pub dests: Vec<FileDest>,
 }
 
@@ -226,8 +261,25 @@ where
     s.parse::<T>().map_err(conv_err)
 }
 
+fn algos_to_str(algos: &[HashAlgo]) -> String {
+    algos.iter().map(|a| a.name()).collect::<Vec<_>>().join(",")
+}
+
+/// `xxh64` (version 1) or `xxh64,md5`.
+fn algos_from_str(s: &str) -> Result<Vec<HashAlgo>> {
+    let v = s
+        .split(',')
+        .map(|a| HashAlgo::from_str(a.trim()).map_err(conv_err))
+        .collect::<Result<Vec<_>>>()?;
+    if v.is_empty() {
+        return Err(conv_err("job without hash algorithm"));
+    }
+    Ok(v)
+}
+
+/// `algo:hex` (raw digest bytes, also for C4).
 pub(crate) fn digest_to_str(d: &Digest) -> String {
-    d.to_string()
+    format!("{}:{}", d.algo.name(), d.hex())
 }
 
 pub(crate) fn digest_from_str(s: &str) -> Result<Digest> {
@@ -412,6 +464,9 @@ impl Journal {
         if v == 0 {
             conn.execute_batch(SCHEMA)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        } else if v == 1 {
+            conn.execute_batch(MIGRATE_1_TO_2)?;
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if v != SCHEMA_VERSION {
             return Err(conv_err(format!(
                 "journal schema version {v} is newer than this Wrangle ({SCHEMA_VERSION})"
@@ -430,20 +485,22 @@ impl Journal {
             .unwrap_or(0) as i64;
         tx.execute(
             "INSERT INTO jobs (id, created_unix, source, source_display, mode, algo, chunk_size, \
-             buffers, ignore_json, fingerprint, phase, reason) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+             buffers, ignore_json, fingerprint, phase, reason, options_json) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 j.id,
                 created,
                 path_to_bytes(&j.source),
                 j.source.to_string_lossy(),
                 j.mode.as_str(),
-                j.algo.name(),
+                algos_to_str(&j.algos),
                 j.chunk_size as i64,
                 j.buffers as i64,
                 serde_json::to_string(&j.ignore).expect("strings serialise"),
                 j.fingerprint,
                 j.phase.as_str(),
                 j.reason,
+                serde_json::to_string(&j.options).expect("options serialise"),
             ],
         )?;
         for (i, d) in data.dests.iter().enumerate() {
@@ -494,7 +551,7 @@ impl Journal {
             .conn
             .query_row(
                 "SELECT id, created_unix, source, mode, algo, chunk_size, buffers, ignore_json, \
-                 fingerprint, phase, reason FROM jobs WHERE id = ?1",
+                 fingerprint, phase, reason, options_json FROM jobs WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -509,11 +566,13 @@ impl Journal {
                         r.get::<_, String>(8)?,
                         r.get::<_, String>(9)?,
                         r.get::<_, Option<String>>(10)?,
+                        r.get::<_, String>(11)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((id, created, source, mode, algo, chunk, bufs, ignore, fp, phase, reason)) = job
+        let Some((id, created, source, mode, algo, chunk, bufs, ignore, fp, phase, reason, opts)) =
+            job
         else {
             return Ok(None);
         };
@@ -522,17 +581,18 @@ impl Journal {
             created: UNIX_EPOCH + Duration::from_secs(created.max(0) as u64),
             source: path_from_bytes(&source),
             mode: parse(mode)?,
-            algo: parse(algo)?,
+            algos: algos_from_str(&algo)?,
             chunk_size: chunk as usize,
             buffers: bufs as usize,
             ignore: serde_json::from_str(&ignore).map_err(conv_err)?,
             fingerprint: fp,
             phase: parse(phase)?,
             reason,
+            options: serde_json::from_str(&opts).map_err(conv_err)?,
         };
 
         let mut stmt = self.conn.prepare(
-            "SELECT parent, root, state, reason, sync_method FROM destinations WHERE job_id = ?1 ORDER BY idx",
+            "SELECT parent, root, state, reason, sync_method, mhl FROM destinations WHERE job_id = ?1 ORDER BY idx",
         )?;
         let dests = stmt
             .query_map(params![id], |r| {
@@ -542,23 +602,28 @@ impl Journal {
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             })?
             .map(|row| {
-                let (p, root, st, reason, sm) = row?;
+                let (p, root, st, reason, sm, mhl) = row?;
                 Ok(DestRow {
                     parent: path_from_bytes(&p),
                     root: path_from_bytes(&root),
                     state: parse(st)?,
                     reason,
                     sync_method: sm.as_deref().and_then(parse_sync),
+                    mhl: mhl
+                        .map(|m| serde_json::from_str(&m).map_err(conv_err))
+                        .transpose()?
+                        .unwrap_or_default(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
 
         let mut stmt = self.conn.prepare(
-            "SELECT rel, size, mtime_secs, mtime_nanos, source_hash, source_verify_hash, source_error \
-             FROM files WHERE job_id = ?1 ORDER BY idx",
+            "SELECT rel, size, mtime_secs, mtime_nanos, source_hash, source_verify_hash, source_error, \
+             other_hashes FROM files WHERE job_id = ?1 ORDER BY idx",
         )?;
         let mut files = stmt
             .query_map(params![id], |r| {
@@ -570,10 +635,11 @@ impl Journal {
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
                 ))
             })?
             .map(|row| {
-                let (rel, size, s, n, sh, svh, se) = row?;
+                let (rel, size, s, n, sh, svh, se, oh) = row?;
                 Ok(FileRow {
                     rel: path_from_bytes(&rel),
                     size: size as u64,
@@ -581,6 +647,12 @@ impl Journal {
                     source_hash: opt_digest(sh)?,
                     source_verify_hash: opt_digest(svh)?,
                     source_error: se,
+                    other_hashes: oh
+                        .as_deref()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .map(digest_from_str)
+                        .collect::<Result<_>>()?,
                     dests: Vec::new(),
                 })
             })
@@ -628,8 +700,16 @@ impl Journal {
 
     pub fn set_dest(&mut self, id: &str, d: usize, row: &DestRow) -> Result<()> {
         self.conn.execute(
-            "UPDATE destinations SET state = ?3, reason = ?4, sync_method = ?5 WHERE job_id = ?1 AND idx = ?2",
-            params![id, d as i64, row.state.as_str(), row.reason, row.sync_method.map(sync_str)],
+            "UPDATE destinations SET state = ?3, reason = ?4, sync_method = ?5, mhl = ?6 \
+             WHERE job_id = ?1 AND idx = ?2",
+            params![
+                id,
+                d as i64,
+                row.state.as_str(),
+                row.reason,
+                row.sync_method.map(sync_str),
+                serde_json::to_string(&row.mhl).expect("strings serialise"),
+            ],
         )?;
         Ok(())
     }
@@ -639,14 +719,19 @@ impl Journal {
     pub fn save_file(&mut self, id: &str, idx: usize, f: &FileRow, dests: &[usize]) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE files SET source_hash = ?3, source_verify_hash = ?4, source_error = ?5 \
-             WHERE job_id = ?1 AND idx = ?2",
+            "UPDATE files SET source_hash = ?3, source_verify_hash = ?4, source_error = ?5, \
+             other_hashes = ?6 WHERE job_id = ?1 AND idx = ?2",
             params![
                 id,
                 idx as i64,
                 f.source_hash.as_ref().map(digest_to_str),
                 f.source_verify_hash.as_ref().map(digest_to_str),
-                f.source_error
+                f.source_error,
+                f.other_hashes
+                    .iter()
+                    .map(digest_to_str)
+                    .collect::<Vec<_>>()
+                    .join(" "),
             ],
         )?;
         for &d in dests {

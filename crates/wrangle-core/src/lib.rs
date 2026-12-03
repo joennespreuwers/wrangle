@@ -12,14 +12,19 @@ mod copy;
 mod engine;
 pub mod io;
 pub mod journal;
+mod mhl;
 pub mod names;
 mod preflight;
+mod safe;
 mod scan;
 mod verify;
+mod verify_folder;
 
 pub use engine::{resume, start};
 pub use preflight::{PreflightError, Warning};
+pub use safe::SafeToFormat;
 pub use scan::{ScanEntry, DEFAULT_IGNORE};
+pub use verify_folder::{verify_folder, FolderVerifyReport};
 
 use serde::Serialize;
 use std::path::PathBuf;
@@ -70,7 +75,15 @@ pub struct JobSpec {
     /// Parent folders; the source is copied into `<dest>/<source name>/`.
     pub destinations: Vec<PathBuf>,
     pub mode: VerifyMode,
-    pub algo: HashAlgo,
+    /// Hash algorithms computed from the copy stream. The first one is used
+    /// for verification; the others are recorded (MHL, reports). If the
+    /// card's own MHL history only has other formats, those are added.
+    pub algos: Vec<HashAlgo>,
+    /// Verified copies on distinct physical devices needed before the card
+    /// is SAFE TO FORMAT (plan §3.7).
+    pub min_copies: usize,
+    /// Also write a legacy MHL 1.1 file on each destination.
+    pub legacy_mhl: bool,
     /// File/dir names skipped as OS junk. Matched on the final path component;
     /// a trailing `*` is a prefix match.
     pub ignore: Vec<String>,
@@ -86,7 +99,9 @@ impl JobSpec {
             source: source.into(),
             destinations,
             mode: VerifyMode::SourceDest,
-            algo: HashAlgo::Xxh64,
+            algos: vec![HashAlgo::Xxh64],
+            min_copies: 2,
+            legacy_mhl: false,
             ignore: DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect(),
             chunk_size: 8 << 20,
             buffers: 16,
@@ -241,7 +256,10 @@ pub struct FileResult {
     pub source_hash: Option<Digest>,
     /// Second, independent source read (`source+dest` only).
     pub source_verify_hash: Option<Digest>,
-    /// Source-side failure (read error, changed during copy, unstable reads).
+    /// The job's other algorithms, from the same copy stream.
+    pub other_hashes: Vec<Digest>,
+    /// Source-side failure (read error, changed during copy, unstable reads,
+    /// mismatch with the card's own MHL history).
     pub source_error: Option<String>,
     pub destinations: Vec<DestFile>,
 }
@@ -261,6 +279,11 @@ pub struct DestinationResult {
     pub state: DestinationState,
     pub reason: Option<String>,
     pub sync_method: Option<SyncMethod>,
+    /// MHL files written on this destination (ASC MHL generations, and the
+    /// legacy MHL 1.1 file if asked for), relative to `root`.
+    pub mhl: Vec<String>,
+    /// Physical devices behind this destination (plan §3.7).
+    pub devices: Vec<wrangle_io::PhysicalDevice>,
     pub bytes_written: u64,
     pub verified_files: usize,
     pub failed_files: usize,
@@ -318,8 +341,13 @@ pub struct JobReport {
     pub wrangle_version: &'static str,
     pub source: PathBuf,
     pub mode: VerifyMode,
-    pub algo: HashAlgo,
+    pub algos: Vec<HashAlgo>,
     pub outcome: Outcome,
+    /// The SAFE TO FORMAT verdict, with the reasons when it is not safe.
+    pub safe_to_format: SafeToFormat,
+    /// MHL histories found on the source (relative folders); every file in
+    /// them was checked against all recorded hashes.
+    pub source_histories: Vec<String>,
     /// Why the job is paused or cancelled, if it is.
     pub reason: Option<String>,
     pub total_bytes: u64,

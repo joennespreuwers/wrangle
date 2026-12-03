@@ -1,10 +1,13 @@
 //! Checks that run before a single byte is written (plan §5.1).
 
+use crate::io::Io;
+use crate::names::{self, FsFamily, Host};
 use crate::scan::Scan;
 use crate::JobSpec;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use wrangle_io::{same_physical, DeviceSet, FsType};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PreflightError {
@@ -29,6 +32,22 @@ pub enum PreflightError {
     },
     #[error("not enough free space on the volume holding {path}: need {need} bytes, have {have}")]
     NoSpace { path: PathBuf, need: u64, have: u64 },
+    #[error("names on the source cannot be stored on {dest} ({fs}):\n{details}")]
+    IllegalNames {
+        dest: PathBuf,
+        fs: FsFamily,
+        details: String,
+    },
+    #[error("names on the source would collide on {dest}:\n{details}")]
+    NameCollisions { dest: PathBuf, details: String },
+    #[error("{} file(s) are larger than {fs} allows (4 GiB - 1) on {dest}: {}", files.len(), shown(files))]
+    TooLarge {
+        dest: PathBuf,
+        fs: FsFamily,
+        files: Vec<PathBuf>,
+    },
+    #[error("the source's MHL history cannot be read: {0}")]
+    SourceHistory(String),
     #[error("cannot read destination {path}: {error}")]
     Io {
         path: PathBuf,
@@ -39,8 +58,24 @@ pub enum PreflightError {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Warning {
-    /// Two destinations share a volume: they count as ONE copy.
-    SameVolume { destinations: Vec<PathBuf> },
+    /// Destinations on one physical device (same volume, same APFS
+    /// container, same disk or same server): they count as ONE copy.
+    SameDevice { destinations: Vec<PathBuf> },
+    /// A destination on the source's own physical device is not a backup.
+    DestinationOnSourceDevice { destination: PathBuf },
+    /// The physical device of a path could not be identified; it counts as
+    /// the same device as any other unknown one.
+    UnknownDevice { path: PathBuf, reason: String },
+    /// The card carries MHL history: every file is checked against it.
+    SourceHistory {
+        folders: Vec<String>,
+        /// Algorithms added to the job so every recorded hash can be checked.
+        added_algos: Vec<String>,
+    },
+    /// Files listed in the card's MHL history that are not on the card.
+    MissingFromHistory { count: usize, examples: Vec<String> },
+    /// An MHL could not be written on a destination.
+    MhlNotWritten { destination: usize, reason: String },
     /// Symlinks on the source are not followed or copied.
     SymlinksSkipped { count: usize },
     /// Zero-byte files are often a camera fault (plan §5.2).
@@ -60,7 +95,81 @@ fn canon(p: &Path) -> Result<PathBuf, PreflightError> {
     })
 }
 
-pub(crate) fn preflight(spec: &JobSpec, scan: &Scan, total: u64) -> Result<Plan, PreflightError> {
+fn shown(files: &[PathBuf]) -> String {
+    let mut v: Vec<String> = files
+        .iter()
+        .take(10)
+        .map(|p| p.display().to_string())
+        .collect();
+    if files.len() > 10 {
+        v.push(format!("… and {} more", files.len() - 10));
+    }
+    v.join(", ")
+}
+
+/// Name-rule family for a detected filesystem.
+pub(crate) fn family(fs: &FsType) -> FsFamily {
+    match fs {
+        FsType::Apfs => FsFamily::Apfs,
+        FsType::Hfs => FsFamily::HfsPlus,
+        FsType::Exfat => FsFamily::ExFat,
+        FsType::Fat => FsFamily::Fat32,
+        FsType::Ntfs => FsFamily::Ntfs,
+        FsType::Ext4 => FsFamily::Ext4,
+        FsType::Smb => FsFamily::Smb,
+        FsType::Nfs | FsType::Other(_) => FsFamily::Unknown,
+    }
+}
+
+/// Destination name rules, collisions and file size limits (plan §5.1).
+fn check_names(io: &dyn Io, dc: &Path, root: &Path, scan: &Scan) -> Result<(), PreflightError> {
+    let fs = io
+        .filesystem(dc)
+        .map(|t| family(&t))
+        .unwrap_or(FsFamily::Unknown);
+    let rels: Vec<PathBuf> = scan
+        .files
+        .iter()
+        .map(|f| f.rel.clone())
+        .chain(scan.dirs.iter().cloned())
+        .collect();
+    let issues = names::check_paths(root, &rels, fs, Host::current(false));
+    if !issues.is_empty() {
+        return Err(PreflightError::IllegalNames {
+            dest: dc.to_path_buf(),
+            fs,
+            details: names::describe_name_issues(&issues, fs),
+        });
+    }
+    let collisions = names::find_collisions(&rels, fs.usually_case_insensitive());
+    if !collisions.is_empty() {
+        return Err(PreflightError::NameCollisions {
+            dest: dc.to_path_buf(),
+            details: names::describe_collisions(&collisions),
+        });
+    }
+    let big: Vec<PathBuf> = scan
+        .files
+        .iter()
+        .filter(|f| names::file_too_large(f.size, fs))
+        .map(|f| f.rel.clone())
+        .collect();
+    if !big.is_empty() {
+        return Err(PreflightError::TooLarge {
+            dest: dc.to_path_buf(),
+            fs,
+            files: big,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn preflight(
+    spec: &JobSpec,
+    scan: &Scan,
+    total: u64,
+    io: &dyn Io,
+) -> Result<Plan, PreflightError> {
     if spec.destinations.is_empty() {
         return Err(PreflightError::NoDestinations);
     }
@@ -93,6 +202,7 @@ pub(crate) fn preflight(spec: &JobSpec, scan: &Scan, total: u64) -> Result<Plan,
         if root.symlink_metadata().is_ok() {
             return Err(PreflightError::TargetExists(root));
         }
+        check_names(io, &dc, &root, scan)?;
         probe_writable(&dc)?;
         let vol = wrangle_io::volume_id(&dc).map_err(|error| PreflightError::Io {
             path: d.clone(),
@@ -121,11 +231,58 @@ pub(crate) fn preflight(spec: &JobSpec, scan: &Scan, total: u64) -> Result<Plan,
     }
 
     let mut warnings = Vec::new();
-    for dests in by_volume.into_values() {
-        if dests.len() > 1 {
-            warnings.push(Warning::SameVolume {
-                destinations: dests,
+    // Physical devices: same volume always means same device.
+    let lookup = |p: &Path, warnings: &mut Vec<Warning>| -> Option<DeviceSet> {
+        match io.devices(p) {
+            Ok(set) => {
+                if set.has_unknown() {
+                    warnings.push(Warning::UnknownDevice {
+                        path: p.to_path_buf(),
+                        reason: "the drive did not report an identity".into(),
+                    });
+                }
+                Some(set)
+            }
+            Err(e) => {
+                warnings.push(Warning::UnknownDevice {
+                    path: p.to_path_buf(),
+                    reason: e.to_string(),
+                });
+                None
+            }
+        }
+    };
+    let src_dev = lookup(&source, &mut warnings);
+    let dev: Vec<Option<DeviceSet>> = seen.iter().map(|d| lookup(d, &mut warnings)).collect();
+    let vols: Vec<Option<u64>> = seen.iter().map(|d| wrangle_io::volume_id(d).ok()).collect();
+    let same = |a: usize, b: usize| {
+        (vols[a].is_some() && vols[a] == vols[b])
+            || matches!((&dev[a], &dev[b]), (Some(x), Some(y)) if same_physical(x, y))
+    };
+    let mut grouped = vec![false; seen.len()];
+    for a in 0..seen.len() {
+        if grouped[a] {
+            continue;
+        }
+        let group: Vec<usize> = (a..seen.len())
+            .filter(|&b| !grouped[b] && same(a, b))
+            .collect();
+        if group.len() > 1 {
+            for &g in &group {
+                grouped[g] = true;
+            }
+            warnings.push(Warning::SameDevice {
+                destinations: group.iter().map(|&g| seen[g].clone()).collect(),
             });
+        }
+    }
+    if let Some(src) = &src_dev {
+        for (i, d) in dev.iter().enumerate() {
+            if matches!(d, Some(set) if same_physical(src, set)) {
+                warnings.push(Warning::DestinationOnSourceDevice {
+                    destination: seen[i].clone(),
+                });
+            }
         }
     }
     if !scan.symlinks.is_empty() {

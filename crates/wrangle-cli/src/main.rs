@@ -9,7 +9,7 @@ use std::time::Instant;
 use wrangle_core::journal::Journal;
 use wrangle_core::{
     DestStatus, DestinationState, Event, JobError, JobReport, JobSpec, Outcome, RunOptions, Stage,
-    VerifyMode,
+    VerifyMode, Warning,
 };
 use wrangle_hash::HashAlgo;
 
@@ -20,7 +20,8 @@ use wrangle_hash::HashAlgo;
     about = "Verified multi-destination media offloads",
     after_help = "Exit codes: 0 all verified, 1 usage/internal error, 2 partial (a destination \
                   dropped out; resume to finish), 3 failed, 4 preflight refused (nothing written), \
-                  5 paused or cancelled (resume to finish)."
+                  5 paused or cancelled (resume to finish). Exit code 0 does not mean SAFE TO \
+                  FORMAT: check the verdict line (or `safe_to_format` in --json)."
 )]
 struct Cli {
     /// Journal database (default: per-user data folder, or $WRANGLE_HOME).
@@ -48,9 +49,17 @@ enum Cmd {
         /// Verification: source+dest (default), dest, or inline (no readback).
         #[arg(short, long, default_value = "source+dest")]
         mode: VerifyMode,
-        /// Checksum algorithm.
-        #[arg(long = "hash", default_value = "xxh64")]
-        hash: HashAlgo,
+        /// Checksum algorithms, comma-separated: xxh64, xxh3, xxh128, md5,
+        /// sha1, sha256, c4. The first is used for verification; all go
+        /// into the MHL.
+        #[arg(long = "hash", default_value = "xxh64", value_delimiter = ',')]
+        hash: Vec<HashAlgo>,
+        /// Verified copies on separate physical drives needed for SAFE TO FORMAT.
+        #[arg(long, default_value_t = 2)]
+        copies: usize,
+        /// Also write a legacy MHL 1.1 file next to the ASC MHL history.
+        #[arg(long)]
+        legacy_mhl: bool,
         /// I/O buffer size in MiB.
         #[arg(long, default_value_t = 8)]
         chunk_mib: usize,
@@ -59,6 +68,12 @@ enum Cmd {
     Resume {
         /// The job id printed by `offload` (see `wrangle status`).
         job_id: String,
+    },
+    /// Re-check a folder against its ASC MHL history, reading every file
+    /// uncached (e.g. a backup drive, months later).
+    Verify {
+        /// The folder that contains `ascmhl/`.
+        path: PathBuf,
     },
     /// List recent jobs and their state.
     Status {
@@ -87,11 +102,15 @@ fn main() -> ExitCode {
             dest,
             mode,
             hash,
+            copies,
+            legacy_mhl,
             chunk_mib,
         } => {
             let mut spec = JobSpec::new(source, dest);
             spec.mode = mode;
-            spec.algo = hash;
+            spec.algos = hash;
+            spec.min_copies = copies.max(1);
+            spec.legacy_mhl = legacy_mhl;
             spec.chunk_size = chunk_mib.clamp(1, 256) << 20;
             run(cli.json, |opts, on_event| {
                 wrangle_core::start(&spec, &mut journal, opts, on_event)
@@ -101,6 +120,114 @@ fn main() -> ExitCode {
             wrangle_core::resume(&job_id, &mut journal, opts, on_event)
         }),
         Cmd::Status { limit } => status(&journal, limit, cli.json),
+        Cmd::Verify { path } => verify(&path, cli.json),
+    }
+}
+
+fn verify(path: &std::path::Path, json: bool) -> ExitCode {
+    let tty = std::io::stderr().is_terminal() && !json;
+    let mut n = 0usize;
+    let res = wrangle_core::verify_folder(path, |p| {
+        n += 1;
+        if tty {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            eprint!("\r\x1b[K  {n} {name}");
+        }
+    });
+    if tty {
+        eprint!("\r\x1b[K");
+    }
+    let report = match res {
+        Ok(r) => r,
+        Err(e) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ok": false, "error": e.to_string() })
+                );
+            } else {
+                eprintln!("cannot verify {}: {e}", path.display());
+            }
+            return ExitCode::from(1);
+        }
+    };
+    if json {
+        let v = serde_json::json!({
+            "ok": report.is_ok(),
+            "verified": report.verified.len(),
+            "missing": report.missing,
+            "new_files": report.new_files,
+            "size_mismatches": report.size_mismatches.iter().map(|m| serde_json::json!({"path": m.path, "expected": m.expected, "actual": m.actual})).collect::<Vec<_>>(),
+            "hash_mismatches": report.hash_mismatches.iter().map(|m| serde_json::json!({"path": m.path, "format": m.format, "expected": m.expected, "actual": m.actual})).collect::<Vec<_>>(),
+            "unverifiable": report.unverifiable,
+            "read_errors": report.read_errors.iter().map(|e| serde_json::json!({"path": e.path, "error": e.message})).collect::<Vec<_>>(),
+            "chain_issues": report.chain_issues.iter().map(|c| format!("{}: {}", c.history, c.issue)).collect::<Vec<_>>(),
+            "reference_issues": report.reference_issues.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
+            "report": report.to_string(),
+        });
+        println!("{}", serde_json::to_string_pretty(&v).expect("json"));
+    } else {
+        println!("{report}");
+        if report.is_ok() {
+            println!(
+                "\nOK: {} file(s) match the MHL history.",
+                report.verified.len()
+            );
+        } else {
+            println!("\nFAILED: the folder does not match its MHL history.");
+        }
+    }
+    ExitCode::from(if report.is_ok() { 0 } else { 3 })
+}
+
+fn describe(w: &Warning) -> String {
+    let list = |v: &[PathBuf]| {
+        v.iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match w {
+        Warning::SameDevice { destinations } => format!(
+            "these destinations are on ONE physical drive and count as one copy: {}",
+            list(destinations)
+        ),
+        Warning::DestinationOnSourceDevice { destination } => format!(
+            "{} is on the same physical device as the source: it is not a backup",
+            destination.display()
+        ),
+        Warning::UnknownDevice { path, reason } => format!(
+            "cannot identify the physical drive of {} ({reason}); it counts as the same drive as \
+             any other unknown one",
+            path.display()
+        ),
+        Warning::SymlinksSkipped { count } => {
+            format!("{count} symlink(s) on the source are not followed or copied")
+        }
+        Warning::ZeroByteFiles { count } => {
+            format!("{count} zero-byte file(s) on the source: often a camera fault, check them")
+        }
+        Warning::SourceHistory {
+            folders,
+            added_algos,
+        } => {
+            let mut s = format!(
+                "the source has MHL history ({}): every file is checked against every recorded hash",
+                folders.join(", ")
+            );
+            if !added_algos.is_empty() {
+                s.push_str(&format!("; also computing {}", added_algos.join(", ")));
+            }
+            s
+        }
+        Warning::MissingFromHistory { count, examples } => format!(
+            "{count} file(s) in the source's MHL history are not on the source: {}",
+            examples.join(", ")
+        ),
+        Warning::MhlNotWritten {
+            destination,
+            reason,
+        } => format!("no MHL written on destination {destination}: {reason}"),
     }
 }
 
@@ -188,11 +315,7 @@ fn run(
                 );
             }
             Event::Warning { warning } => {
-                let _ = writeln!(
-                    err,
-                    "{clear}  WARNING: {}",
-                    serde_json::to_string(warning).unwrap_or_default()
-                );
+                let _ = writeln!(err, "{clear}  WARNING: {}", describe(warning));
             }
             Event::Progress {
                 stage,
@@ -297,6 +420,15 @@ fn print_summary(report: &JobReport) {
             report.cache_bypass
         );
     }
+    if report.algos.len() > 1 {
+        let names: Vec<_> = report.algos.iter().map(|a| a.name()).collect();
+        let _ = writeln!(
+            out,
+            "hashes: {} (verified with {})",
+            names.join(", "),
+            names[0]
+        );
+    }
     for (i, d) in report.destinations.iter().enumerate() {
         let state = match d.state {
             DestinationState::Active => String::new(),
@@ -312,6 +444,9 @@ fn print_summary(report: &JobReport) {
             d.failed_files,
             d.sync_method
         );
+        if !d.mhl.is_empty() {
+            let _ = writeln!(out, "          MHL: {}", d.mhl.join(", "));
+        }
     }
     let src_bad = report
         .files
@@ -355,8 +490,17 @@ fn print_summary(report: &JobReport) {
         Outcome::Failed => "FAILED: see the errors above. Do not format the source.".into(),
     };
     let _ = writeln!(out, "\n{verdict}");
-    let _ = writeln!(
-        out,
-        "(No SAFE TO FORMAT status yet: it needs the physical-device and MHL checks, coming in Phase 1.)"
-    );
+    let s = &report.safe_to_format;
+    if s.safe {
+        let _ = writeln!(
+            out,
+            "\nSAFE TO FORMAT: {} verified copies with MHL on separate physical drives.",
+            s.counted_copies
+        );
+    } else {
+        let _ = writeln!(out, "\nNOT SAFE TO FORMAT:");
+        for r in &s.reasons {
+            let _ = writeln!(out, "  - {r}");
+        }
+    }
 }
