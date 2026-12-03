@@ -70,6 +70,28 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// A copy is only as good as the source read it came from: once the
+    /// source of file `idx` has failed (unstable read, MHL mismatch, size
+    /// drift), no copy of it may stand as `written` or `verified`, even if
+    /// its readback matched the (wrong) copy-stream hash.
+    pub fn demote_copies(&mut self, idx: usize) -> Result<(), JobError> {
+        let Some(reason) = self.data.files[idx].source_error.clone() else {
+            return Ok(());
+        };
+        let mut changed = Vec::new();
+        for (d, fd) in self.data.files[idx].dests.iter_mut().enumerate() {
+            if matches!(fd.state, FdState::Written | FdState::Verified) {
+                fd.state = FdState::Failed;
+                fd.error = Some(format!("not trustworthy, the source failed: {reason}"));
+                changed.push(d);
+            }
+        }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        self.save_file(idx, &changed)
+    }
+
     pub fn save_file(&mut self, idx: usize, dests: &[usize]) -> Result<(), JobError> {
         let id = self.id();
         self.journal
@@ -130,7 +152,8 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn source_present(&self) -> bool {
-        std::fs::read_dir(&self.data.job.source).is_ok()
+        self.opts.io.is_present(&self.data.job.source)
+            && std::fs::read_dir(&self.data.job.source).is_ok()
     }
 
     pub fn dest_active(&self, d: usize) -> bool {
@@ -439,7 +462,7 @@ pub fn resume(
 
     for d in 0..ctx.data.dests.len() {
         let root = ctx.data.dests[d].root.clone();
-        if !root.is_dir() {
+        if !ctx.opts.io.is_present(&root) {
             let reason = format!("{} is not connected", root.display());
             if ctx.data.dests[d].state == DestState::Active {
                 ctx.dest_unavailable(d, DestState::Lost, reason)?;
@@ -574,6 +597,9 @@ fn drive(ctx: &mut Ctx, scan: &Scan) -> Result<(), JobError> {
         }
     }
     verify::flag_all_destination_mismatches(ctx)?;
+    for i in 0..ctx.data.files.len() {
+        ctx.demote_copies(i)?;
+    }
     if ctx.stop.is_none() && ctx.data.job.mode != VerifyMode::Inline {
         write_mhls(ctx)?;
     }

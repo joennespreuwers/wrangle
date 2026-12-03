@@ -4,9 +4,8 @@ A free, open-source tool for offloading camera cards: one source copied to
 several drives, with every copy verified against what is really on the media.
 It runs on macOS, Linux and Windows.
 
-> **Status: Phase 1 in progress (unreleased on `main`; crates.io has the
-> 0.0.1 spike). Do not use it as your only offload tool on a paid shoot yet:
-> run it alongside your current tool.** See [`plan.md`](plan.md) for the
+> **Status: Phase 1, 0.1.0 (CLI MVP). Do not use it as your only offload tool
+> on a paid shoot yet: run it alongside your current tool.** See [`plan.md`](plan.md) for the
 > roadmap.
 
 ## What it does today
@@ -85,6 +84,15 @@ cargo build --release
 cargo test --workspace
 ```
 
+The release gate is the fault-injection suite
+(`crates/wrangle-core/tests/faults.rs`): the real engine runs on a volume
+that flips bits, drops writes, returns EIO, fills up and vanishes, and every
+run must make no false "verified" or "safe" claim. For a longer random sweep:
+
+```bash
+WRANGLE_FAULT_SEEDS=500 cargo test --release -p wrangle-core --test faults
+```
+
 To run the cache-bypass test (macOS: no root needed; Linux: needs root for a
 loop device):
 
@@ -97,9 +105,11 @@ Workspace layout:
 | Crate | Role |
 |---|---|
 | `wrangle` (`crates/wrangle-cli`) | the `wrangle` command |
-| `wrangle-core` | scan, preflight, copy, verify; emits events |
-| `wrangle-io` | platform I/O: uncached reads, full flushes, no-replace rename |
-| `wrangle-hash` | streaming hashers |
+| `wrangle-core` | scan, preflight, copy, verify, journal, resume, SAFE TO FORMAT; emits events |
+| `wrangle-io` | platform I/O: uncached reads, full flushes, no-replace rename, device identity |
+| `wrangle-hash` | streaming hashers (xxHash, MD5, SHA-1/256, C4) |
+| `wrangle-mhl` | ASC MHL v1.0 read, write and verify |
+| `wrangle-report` | TXT, CSV and JSON job reports |
 
 Issues labelled `data-integrity` block releases.
 

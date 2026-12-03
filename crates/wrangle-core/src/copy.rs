@@ -180,7 +180,7 @@ pub(crate) fn copy_pass(ctx: &mut Ctx, dirs: &[PathBuf]) -> Result<(), JobError>
         folders.insert(0, root.clone());
         for dir in folders.iter().rev() {
             if let Err(e) = ctx.opts.io.sync_dir(dir) {
-                if !root.is_dir() {
+                if !ctx.opts.io.is_present(&root) {
                     let reason = format!("lost while flushing folders: {e}");
                     ctx.dest_unavailable(d, DestState::Lost, reason)?;
                 } else {
@@ -275,6 +275,13 @@ fn read_file(
         }
     };
     let end = match end {
+        // A reader that ends early (lying EOF, a truncating driver) would
+        // otherwise give consistent short copies that verify against their
+        // own short hash.
+        ReadEnd::Ok if file_done != size => ReadEnd::Error(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("read ended at {file_done} of {size} bytes"),
+        )),
         ReadEnd::Ok if !unchanged(&path, size, mtime) => {
             fail_source(ctx, idx, "source modified during copy".into())?;
             ReadEnd::Changed
@@ -610,7 +617,7 @@ impl Writer {
         let msg = format!("{what}: {e}");
         let r = if e.kind() == io::ErrorKind::StorageFull {
             WriteResult::Unavailable(DestState::Full, msg)
-        } else if !self.root.is_dir() {
+        } else if !self.io.is_present(&self.root) {
             WriteResult::Unavailable(DestState::Lost, msg)
         } else {
             WriteResult::Failed(msg)

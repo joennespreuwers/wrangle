@@ -37,6 +37,41 @@ Observations:
   every destination. The engine test with 1,500 small files takes ~14 s.
   Plan §3.2 (pipelining several files per destination on SSDs) addresses this.
 
+## Run 2: 2026-12-03, Phase 1 (0.1.0), `wrangle bench`
+
+Machine: Apple M3 Pro, macOS 26.5.1, internal SSD (APFS). Again **source and
+both destinations on the same internal SSD**. Command:
+
+```bash
+wrangle bench -d <dir1> -d <dir2> --size-mib 4096 --files 4 -m <mode> --hash <algos>
+```
+
+4.3 GB in 4 files to 2 destinations, one run each (not interleaved, no
+medians). Includes the journal commits and the MHL write.
+
+| Hash | Mode | Copy | Copy rate (source) | Verify (3 parallel streams) |
+|---|---|---|---|---|
+| xxh64 | source+dest | 6.6 s | 648 MB/s | 2.1 s |
+| xxh64 | inline | 3.9 s | 1090 MB/s | none |
+| xxh3 | source+dest | 3.8 s | 1130 MB/s | 2.0 s |
+| xxh3 | inline | 5.9 s | 728 MB/s | none |
+| xxh64 + md5 | source+dest | 11.7 s | 366 MB/s | 2.4 s |
+| xxh64 + md5 | inline | 8.1 s | 532 MB/s | none |
+
+Observations:
+
+- **Single runs on one SSD are too noisy to rank xxh64 against xxh3.** Copy
+  work is identical in both modes, yet the xxh64 and xxh3 rows swap places
+  between modes. SSD write-cache and thermal state from the previous run
+  dominate. Interleaved, repeated runs on separate drives are still to do.
+- **MD5 is the bottleneck when requested.** It runs on its own thread, but a
+  single MD5 stream tops out around 500–700 MB/s on this CPU, so the copy is
+  capped there. Use MD5 only when a downstream tool needs it; xxh64 or xxh3
+  alone keep up with a fast card reader.
+- Verify reads back about 13 GB (the source and both destinations, in parallel) in
+  about 2 s from the internal SSD. That is far above what external drives
+  deliver, so on real hardware verify time is set by the slowest drive.
+
 ## To do
 
 - Real hardware: CFexpress/SD reader → 2 external NVMe, and → HDD RAID.

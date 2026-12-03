@@ -197,6 +197,10 @@ fn apply(ctx: &mut Ctx, who: Who, i: usize, r: Outcome) -> Result<(), JobError> 
             let problem = match r {
                 Ok((digest, b)) => {
                     ctx.note_bypass(b);
+                    if digest == expected && ctx.data.files[i].source_error.is_some() {
+                        // Matches a hash of a source read that failed.
+                        return ctx.demote_copies(i);
+                    }
                     if digest == expected {
                         let fd = &mut ctx.data.files[i].dests[d];
                         fd.state = FdState::Verified;
@@ -214,7 +218,7 @@ fn apply(ctx: &mut Ctx, who: Who, i: usize, r: Outcome) -> Result<(), JobError> 
                 }
                 Err(e) => {
                     let root = ctx.data.dests[d].root.clone();
-                    if !root.is_dir() {
+                    if !ctx.opts.io.is_present(&root) {
                         return ctx.dest_unavailable(
                             d,
                             DestState::Lost,
@@ -285,6 +289,7 @@ fn apply(ctx: &mut Ctx, who: Who, i: usize, r: Outcome) -> Result<(), JobError> 
             };
             ctx.data.files[i].source_error = Some(reason.clone());
             ctx.save_file(i, &[])?;
+            ctx.demote_copies(i)?;
             ctx.emit(Event::FileFailed {
                 path,
                 destination: None,
@@ -317,6 +322,7 @@ pub(crate) fn flag_all_destination_mismatches(ctx: &mut Ctx) -> Result<(), JobEr
                     .to_string();
             ctx.data.files[i].source_error = Some(reason.clone());
             ctx.save_file(i, &[])?;
+            ctx.demote_copies(i)?;
             ctx.emit(Event::FileFailed {
                 path: ctx.data.files[i].rel.to_string_lossy().into_owned(),
                 destination: None,

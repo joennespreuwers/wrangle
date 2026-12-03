@@ -42,6 +42,11 @@ pub trait Io: Send + Sync {
     fn filesystem(&self, path: &Path) -> io::Result<FsType> {
         wrangle_io::filesystem_type(path)
     }
+    /// Is the volume holding `dir` still connected? Asked after an I/O error
+    /// to tell "this file failed" from "the drive is gone".
+    fn is_present(&self, dir: &Path) -> bool {
+        dir.is_dir()
+    }
 }
 
 pub type SharedIo = Arc<dyn Io>;
