@@ -6,6 +6,7 @@
 //! later drive exactly the same code (plan §2).
 
 mod copy;
+pub mod names;
 mod preflight;
 mod scan;
 mod verify;
