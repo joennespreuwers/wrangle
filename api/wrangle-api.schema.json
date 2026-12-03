@@ -1,0 +1,3093 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/joennespreuwers/wrangle/blob/main/api/wrangle-api.schema.json",
+  "title": "Wrangle daemon API",
+  "description": "JSON-RPC 2.0, one JSON object per line, over a local socket. Generated from the wrangle-api crate; do not edit.",
+  "x-api-version": "1.0.0",
+  "x-methods": [
+    {
+      "name": "api.hello",
+      "description": "Handshake; the first call on every connection.",
+      "params": {
+        "$ref": "#/$defs/HelloParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Hello"
+      }
+    },
+    {
+      "name": "daemon.status",
+      "description": "Daemon version, uptime, active jobs, clients.",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/DaemonStatus"
+      }
+    },
+    {
+      "name": "daemon.shutdown",
+      "description": "Stop the daemon. Refused (`BUSY`) while jobs run, unless `force`: then running jobs are paused first.",
+      "params": {
+        "$ref": "#/$defs/ShutdownParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "subscribe",
+      "description": "Start receiving `event` notifications on this connection.",
+      "params": {
+        "$ref": "#/$defs/SubscribeParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Subscribed"
+      }
+    },
+    {
+      "name": "unsubscribe",
+      "description": "Stop receiving events.",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "job.plan",
+      "description": "Scan and preflight an offload without writing anything.",
+      "params": {
+        "$ref": "#/$defs/OffloadRequest"
+      },
+      "result": {
+        "$ref": "#/$defs/Plan"
+      }
+    },
+    {
+      "name": "job.start",
+      "description": "Start an offload. Returns at once; progress and a preflight refusal arrive as events.",
+      "params": {
+        "$ref": "#/$defs/OffloadRequest"
+      },
+      "result": {
+        "$ref": "#/$defs/Started"
+      }
+    },
+    {
+      "name": "job.pause",
+      "description": "Pause a running job at the next safe point; it stays resumable.",
+      "params": {
+        "$ref": "#/$defs/JobRef"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "job.resume",
+      "description": "Continue a paused, interrupted or partial job.",
+      "params": {
+        "$ref": "#/$defs/JobRef"
+      },
+      "result": {
+        "$ref": "#/$defs/Started"
+      }
+    },
+    {
+      "name": "job.cancel",
+      "description": "Stop a job for good (a paused one too).",
+      "params": {
+        "$ref": "#/$defs/JobRef"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "job.list",
+      "description": "Recent jobs, most recent first.",
+      "params": {
+        "$ref": "#/$defs/ListParams"
+      },
+      "result": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/JobInfo"
+        }
+      }
+    },
+    {
+      "name": "job.get",
+      "description": "Everything about one job, including its latest report.",
+      "params": {
+        "$ref": "#/$defs/JobRef"
+      },
+      "result": {
+        "$ref": "#/$defs/JobDetail"
+      }
+    },
+    {
+      "name": "card.list",
+      "description": "Cards offloaded recently with their SAFE TO FORMAT verdict.",
+      "params": {
+        "$ref": "#/$defs/CardListParams"
+      },
+      "result": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/CardSummary"
+        }
+      }
+    },
+    {
+      "name": "card.status",
+      "description": "One card by fingerprint.",
+      "params": {
+        "$ref": "#/$defs/CardRef"
+      },
+      "result": {
+        "$ref": "#/$defs/CardSummary"
+      }
+    },
+    {
+      "name": "volume.list",
+      "description": "Mounted volumes with labels and UUIDs.",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/Volume"
+        }
+      }
+    },
+    {
+      "name": "preset.list",
+      "description": "Presets saved in the daemon's data folder.",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/PresetInfo"
+        }
+      }
+    },
+    {
+      "name": "preset.get",
+      "description": "",
+      "params": {
+        "$ref": "#/$defs/PresetName"
+      },
+      "result": {
+        "$ref": "#/$defs/Preset"
+      }
+    },
+    {
+      "name": "preset.save",
+      "description": "Create or replace a preset.",
+      "params": {
+        "$ref": "#/$defs/PresetSave"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "preset.delete",
+      "description": "",
+      "params": {
+        "$ref": "#/$defs/PresetName"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "verify.start",
+      "description": "Re-check a folder against its ASC MHL history, uncached.",
+      "params": {
+        "$ref": "#/$defs/VerifyParams"
+      },
+      "result": {
+        "$ref": "#/$defs/VerifyStarted"
+      }
+    },
+    {
+      "name": "verify.get",
+      "description": "",
+      "params": {
+        "$ref": "#/$defs/VerifyRef"
+      },
+      "result": {
+        "$ref": "#/$defs/VerifyTask"
+      }
+    },
+    {
+      "name": "catalog.search",
+      "description": "Find a clip in every job ever run.",
+      "params": {
+        "$ref": "#/$defs/SearchParams"
+      },
+      "result": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/CatalogueHit"
+        }
+      }
+    }
+  ],
+  "x-notifications": [
+    {
+      "name": "event",
+      "description": "Sent after `subscribe`. Clients must ignore event types they don't know.",
+      "params": {
+        "$ref": "#/$defs/EventEnvelope"
+      }
+    }
+  ],
+  "x-error": {
+    "$ref": "#/$defs/RpcError"
+  },
+  "x-error-codes": {
+    "parse_error": -32700,
+    "invalid_request": -32600,
+    "method_not_found": -32601,
+    "invalid_params": -32602,
+    "internal_error": -32603,
+    "not_found": -32001,
+    "bad_request": -32002,
+    "version_mismatch": -32003,
+    "busy": -32004,
+    "cannot_resume": -32005
+  },
+  "$defs": {
+    "CacheBypass": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "no_cache",
+          "description": "macOS `F_NOCACHE`, after evicting already-cached pages with\n`msync(MS_INVALIDATE)`."
+        },
+        {
+          "type": "string",
+          "const": "direct_io",
+          "description": "Linux `O_DIRECT`."
+        },
+        {
+          "type": "string",
+          "const": "fadvise_fallback",
+          "description": "Linux fallback when `O_DIRECT` is refused (tmpfs, some FUSE):\n`posix_fadvise(DONTNEED)` before reading. Weaker; always reported."
+        },
+        {
+          "type": "string",
+          "const": "no_buffering",
+          "description": "Windows `FILE_FLAG_NO_BUFFERING`."
+        }
+      ],
+      "description": "How a read avoided the OS page cache. Recorded in reports."
+    },
+    "CameraRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "description": "Regex on the card label, e.g. `^A\\d{3}`."
+        },
+        "camera": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern",
+        "camera"
+      ]
+    },
+    "CardListParams": {
+      "type": "object",
+      "properties": {
+        "since_unix": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "description": "Only cards offloaded since then (Unix seconds). Default: the last\n24 hours.",
+          "default": null
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Default 100.",
+          "default": null
+        }
+      }
+    },
+    "CardRef": {
+      "type": "object",
+      "properties": {
+        "fingerprint": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "fingerprint"
+      ]
+    },
+    "CardSummary": {
+      "type": "object",
+      "properties": {
+        "fingerprint": {
+          "type": "string",
+          "description": "Sorted paths, sizes and mtimes of the card's files, hashed."
+        },
+        "source": {
+          "type": "string",
+          "description": "Source path of the most recent job."
+        },
+        "job_id": {
+          "type": "string",
+          "description": "The most recent job of this card."
+        },
+        "phase": {
+          "type": "string"
+        },
+        "created_unix": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "jobs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Every job of this card, most recent first."
+        },
+        "safe_to_format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SafeToFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The verdict of the most recent run, when it reached the end."
+        }
+      },
+      "required": [
+        "fingerprint",
+        "source",
+        "job_id",
+        "phase",
+        "created_unix",
+        "jobs"
+      ],
+      "description": "A card (by content fingerprint) and its most recent job: the card wall."
+    },
+    "CatalogueCopy": {
+      "type": "object",
+      "properties": {
+        "root": {
+          "type": "string",
+          "description": "The card folder on that destination."
+        },
+        "devices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Physical devices it was on (serials where known)."
+        },
+        "destination_state": {
+          "type": "string",
+          "description": "active, lost or full (when the job last ran)."
+        },
+        "state": {
+          "type": "string",
+          "description": "pending, writing, written, verified or failed."
+        }
+      },
+      "required": [
+        "root",
+        "devices",
+        "destination_state",
+        "state"
+      ]
+    },
+    "CatalogueHit": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "description": "Relative to the card / source folder."
+        },
+        "size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "hashes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "`algo:hex` for every algorithm of the job."
+        },
+        "job_created_unix": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "source": {
+          "type": "string"
+        },
+        "job_phase": {
+          "type": "string"
+        },
+        "copies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CatalogueCopy"
+          }
+        }
+      },
+      "required": [
+        "job_id",
+        "path",
+        "size",
+        "hashes",
+        "job_created_unix",
+        "source",
+        "job_phase",
+        "copies"
+      ],
+      "description": "One file found by [`Journal::find`], with every copy of it."
+    },
+    "DaemonStatus": {
+      "type": "object",
+      "properties": {
+        "api_version": {
+          "type": "string"
+        },
+        "daemon_version": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "data_dir": {
+          "type": "string"
+        },
+        "started_unix": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Unix seconds."
+        },
+        "active_jobs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Jobs and verify tasks currently running."
+        },
+        "active_verify_tasks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "clients": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Connected clients, this one included."
+        },
+        "last_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The highest event sequence number so far."
+        }
+      },
+      "required": [
+        "api_version",
+        "daemon_version",
+        "pid",
+        "data_dir",
+        "started_unix",
+        "active_jobs",
+        "active_verify_tasks",
+        "clients",
+        "last_seq"
+      ],
+      "description": "`daemon.status`."
+    },
+    "DestFile": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/DestStatus"
+        },
+        "hash": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Digest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "already_present": {
+          "type": "boolean",
+          "description": "The file was already at the destination (merge): not written by this\njob, verified by re-hashing it."
+        }
+      },
+      "required": [
+        "status",
+        "already_present"
+      ]
+    },
+    "DestStatus": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "pending"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "description": "Not written yet (job stopped, destination unavailable, or source failed)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "copied"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "description": "Written, flushed and renamed; not read back (yet, or inline mode)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "verified"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "description": "Uncached readback hash equals the source hash."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "failed"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ]
+        }
+      ]
+    },
+    "DestinationResult": {
+      "type": "object",
+      "properties": {
+        "root": {
+          "type": "string",
+          "description": "Where the source was copied to: `<dest>/<source name>`."
+        },
+        "state": {
+          "$ref": "#/$defs/DestinationState"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sync_method": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SyncMethod"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mhl": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "MHL files written on this destination (ASC MHL generations, and the\nlegacy MHL 1.1 file if asked for), relative to `root`."
+        },
+        "devices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PhysicalDevice"
+          },
+          "description": "Physical devices behind this destination (plan §3.7)."
+        },
+        "bytes_written": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "verified_files": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "failed_files": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "root",
+        "state",
+        "mhl",
+        "devices",
+        "bytes_written",
+        "verified_files",
+        "failed_files"
+      ]
+    },
+    "DestinationState": {
+      "type": "string",
+      "enum": [
+        "active",
+        "lost",
+        "full"
+      ]
+    },
+    "Digest": {
+      "type": "object",
+      "properties": {
+        "algo": {
+          "$ref": "#/$defs/HashAlgo"
+        },
+        "bytes": {
+          "type": "string",
+          "description": "Lowercase hex."
+        }
+      },
+      "required": [
+        "algo",
+        "bytes"
+      ],
+      "description": "A finished hash. `bytes` is the raw digest (see [`HashAlgo::digest_len`]).\n\nSerde stores `bytes` as lowercase hex for every algorithm (for C4 that is\nthe hex of the SHA-512, not the C4 ID)."
+    },
+    "Empty": {
+      "type": "object",
+      "description": "No parameters / no result."
+    },
+    "Event": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "job.state"
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/JobState"
+            },
+            "resumed": {
+              "type": "boolean",
+              "description": "True when this run continues an earlier one.",
+              "default": false
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Why it paused, was refused, cancelled or failed.",
+              "default": null
+            },
+            "refusal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Refusal"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Set with `state: refused`.",
+              "default": null
+            }
+          },
+          "required": [
+            "type",
+            "job_id",
+            "state"
+          ],
+          "description": "A job changed state."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "job.stage"
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "stage": {
+              "$ref": "#/$defs/Stage"
+            }
+          },
+          "required": [
+            "type",
+            "job_id",
+            "stage"
+          ],
+          "description": "A job entered a stage (scan, preflight, copy, verify, done)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "job.scanned"
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "files": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "bytes": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "ignored": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "description": "OS junk skipped (`.DS_Store`, …)."
+            }
+          },
+          "required": [
+            "type",
+            "job_id",
+            "files",
+            "bytes",
+            "ignored"
+          ],
+          "description": "The source was scanned."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "job.progress"
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "progress": {
+              "$ref": "#/$defs/Progress"
+            }
+          },
+          "required": [
+            "type",
+            "job_id",
+            "progress"
+          ],
+          "description": "About 10 per second while copying or verifying."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "job.retry"
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "destination": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0,
+              "description": "`null`: the source."
+            },
+            "attempt": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "job_id",
+            "path",
+            "attempt",
+            "reason"
+          ],
+          "description": "Something failed and is retried."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "file.failed"
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "destination": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0,
+              "description": "`null`: the source."
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "job_id",
+            "path",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "destination.unavailable"
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "destination": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "job_id",
+            "destination",
+            "reason"
+          ],
+          "description": "A destination dropped out (unplugged, full). The others continue."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "preflight.warning"
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "warning": {
+              "$ref": "#/$defs/Warning"
+            }
+          },
+          "required": [
+            "type",
+            "job_id",
+            "warning"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "card.safe"
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "verdict": {
+              "$ref": "#/$defs/SafeToFormat"
+            }
+          },
+          "required": [
+            "type",
+            "job_id",
+            "verdict"
+          ],
+          "description": "The run ended with the card SAFE TO FORMAT."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "card.not_safe"
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "verdict": {
+              "$ref": "#/$defs/SafeToFormat"
+            }
+          },
+          "required": [
+            "type",
+            "job_id",
+            "verdict"
+          ],
+          "description": "The run ended and the card is NOT safe to format; `verdict.reasons`\nsays why."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "job.finished"
+            },
+            "job_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/JobState"
+            },
+            "outcome": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Outcome"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`null` when the job was refused or hit an internal error."
+            },
+            "exit_code": {
+              "type": "integer",
+              "format": "int32",
+              "description": "The CLI's exit code for this result (0 verified, 1 error,\n2 partial, 3 failed, 4 refused, 5 paused or cancelled)."
+            }
+          },
+          "required": [
+            "type",
+            "job_id",
+            "state",
+            "exit_code"
+          ],
+          "description": "The run is over and its report is available (`job.get`)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "volume.mounted"
+            },
+            "volume": {
+              "$ref": "#/$defs/Volume"
+            }
+          },
+          "required": [
+            "type",
+            "volume"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "volume.unmounted"
+            },
+            "volume": {
+              "$ref": "#/$defs/Volume"
+            }
+          },
+          "required": [
+            "type",
+            "volume"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "verify.progress"
+            },
+            "task_id": {
+              "type": "string"
+            },
+            "files_done": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "current": {
+              "type": "string",
+              "description": "The file being read now."
+            }
+          },
+          "required": [
+            "type",
+            "task_id",
+            "files_done",
+            "current"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "verify.done"
+            },
+            "task_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/VerifyState"
+            },
+            "exit_code": {
+              "type": "integer",
+              "format": "int32",
+              "description": "0 matches, 1 error, 3 mismatch."
+            }
+          },
+          "required": [
+            "type",
+            "task_id",
+            "state",
+            "exit_code"
+          ]
+        }
+      ],
+      "description": "Events, tagged by `type`. Clients must ignore types they don't know."
+    },
+    "EventEnvelope": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "time": {
+          "type": "number",
+          "format": "double",
+          "description": "Unix seconds, with fractions."
+        },
+        "event": {
+          "$ref": "#/$defs/Event"
+        }
+      },
+      "required": [
+        "seq",
+        "time",
+        "event"
+      ],
+      "description": "Every event carries a daemon-wide, gap-free sequence number."
+    },
+    "ExistingFolder": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "merge",
+          "description": "Copy into it. Files already there with the same name are not written\nagain: they count as verified only once an uncached re-hash matches\nthe source. A different file with the same name fails (it is never\noverwritten)."
+        },
+        {
+          "type": "string",
+          "const": "suffix",
+          "description": "Copy into `<card>_2` (or the next free number) instead."
+        },
+        {
+          "type": "string",
+          "const": "fail",
+          "description": "Refuse the job."
+        }
+      ],
+      "description": "What to do when `<dest>/<subfolder>/<card>` already exists (plan §5.1).\nWrangle never overwrites a file, whatever the policy."
+    },
+    "FileResult": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path relative to the source root (lossy UTF-8 for display)."
+        },
+        "size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "source_hash": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Digest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Hash of the bytes streamed to the destinations."
+        },
+        "source_verify_hash": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Digest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Second, independent source read (`source+dest` only)."
+        },
+        "other_hashes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Digest"
+          },
+          "description": "The job's other algorithms, from the same copy stream."
+        },
+        "source_error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Source-side failure (read error, changed during copy, unstable reads,\nmismatch with the card's own MHL history)."
+        },
+        "destinations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DestFile"
+          }
+        }
+      },
+      "required": [
+        "path",
+        "size",
+        "other_hashes",
+        "destinations"
+      ]
+    },
+    "FsType": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "apfs",
+            "hfs",
+            "exfat",
+            "ntfs",
+            "ext4",
+            "smb",
+            "nfs"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "fat",
+          "description": "FAT12/16/32 (`msdos` on macOS, `vfat` on Linux)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "other": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "other"
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "description": "Filesystem of the volume a path lives on."
+    },
+    "HashAlgo": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "xxh64",
+            "md5",
+            "sha1"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "xxh3",
+          "description": "XXH3, 64-bit output (`ascmhl` name: `xxh3`)."
+        },
+        {
+          "type": "string",
+          "const": "xxh128",
+          "description": "XXH3, 128-bit output (`ascmhl` name: `xxh128`)."
+        },
+        {
+          "type": "string",
+          "const": "sha256",
+          "description": "Not an `ascmhl` 1.2 hash format: fine for reports and sidecar files,\nbut `ascmhl` cannot read an `.mhl` that uses it."
+        },
+        {
+          "type": "string",
+          "const": "c4",
+          "description": "C4 ID: SHA-512, rendered as base58 with a `c4` prefix."
+        }
+      ]
+    },
+    "HashMismatch": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "format": {
+          "type": "string"
+        },
+        "expected": {
+          "type": "string"
+        },
+        "actual": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "format",
+        "expected",
+        "actual"
+      ]
+    },
+    "Hello": {
+      "type": "object",
+      "properties": {
+        "api_version": {
+          "type": "string"
+        },
+        "daemon_version": {
+          "type": "string",
+          "description": "The daemon's Wrangle version."
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "data_dir": {
+          "type": "string",
+          "description": "Journal, presets and the reports library live here."
+        }
+      },
+      "required": [
+        "api_version",
+        "daemon_version",
+        "pid",
+        "data_dir"
+      ]
+    },
+    "HelloParams": {
+      "type": "object",
+      "properties": {
+        "client": {
+          "type": "string",
+          "description": "Who is calling, e.g. `wrangle-cli 0.2.0` or `Wrangle.app 1.0`."
+        },
+        "api_version": {
+          "type": "string",
+          "description": "The API version the client was built against. The daemon refuses a\ndifferent major version."
+        }
+      },
+      "required": [
+        "client",
+        "api_version"
+      ],
+      "description": "`api.hello`: the first call on every connection."
+    },
+    "JobDetail": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/JobState"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_unix": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "progress": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Progress"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "While running."
+        },
+        "refusal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Refusal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set when preflight refused the job."
+        },
+        "report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobReport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The report of the latest finished run."
+        },
+        "reports_written": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReportWritten"
+          },
+          "description": "Report files written at the end of the latest run in this daemon."
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Naming warnings from the request."
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32",
+          "description": "As in `job.finished`, once the run is over."
+        }
+      },
+      "required": [
+        "job_id",
+        "source",
+        "state",
+        "created_unix",
+        "reports_written",
+        "notes"
+      ],
+      "description": "`job.get`: everything the daemon knows about a job."
+    },
+    "JobInfo": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/JobState"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_unix": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Unix seconds."
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Outcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The latest run's outcome, once one finished."
+        },
+        "progress": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Progress"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "While running."
+        }
+      },
+      "required": [
+        "job_id",
+        "source",
+        "state",
+        "created_unix"
+      ],
+      "description": "One job in `job.list`."
+    },
+    "JobRef": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id"
+      ]
+    },
+    "JobReport": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "wrangle_version": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/VerifyMode"
+        },
+        "algos": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HashAlgo"
+          }
+        },
+        "outcome": {
+          "$ref": "#/$defs/Outcome"
+        },
+        "safe_to_format": {
+          "$ref": "#/$defs/SafeToFormat",
+          "description": "The SAFE TO FORMAT verdict, with the reasons when it is not safe."
+        },
+        "source_histories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "MHL histories found on the source (relative folders); every file in\nthem was checked against all recorded hashes."
+        },
+        "created_unix": {
+          "type": "integer",
+          "format": "int64",
+          "description": "When the job was created and when this run ended (Unix seconds)."
+        },
+        "finished_unix": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "tokens": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Token values the job was named with."
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why the job is paused or cancelled, if it is."
+        },
+        "total_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FileResult"
+          }
+        },
+        "destinations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DestinationResult"
+          }
+        },
+        "ignored": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Paths skipped as OS junk (relative to the source)."
+        },
+        "symlinks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Symlinks found on the source; not followed, not copied (plan §5.2)."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Warning"
+          }
+        },
+        "cache_bypass": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CacheBypass"
+          },
+          "description": "How reads bypassed the page cache in this run."
+        },
+        "timings": {
+          "$ref": "#/$defs/Timings",
+          "description": "Times of this run (a resumed job only counts the resumed part)."
+        }
+      },
+      "required": [
+        "job_id",
+        "wrangle_version",
+        "source",
+        "mode",
+        "algos",
+        "outcome",
+        "safe_to_format",
+        "source_histories",
+        "created_unix",
+        "finished_unix",
+        "tokens",
+        "total_bytes",
+        "files",
+        "destinations",
+        "ignored",
+        "symlinks",
+        "warnings",
+        "cache_bypass",
+        "timings"
+      ]
+    },
+    "JobState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "cancelled"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "preparing",
+          "description": "Scanning the source and running preflight checks."
+        },
+        {
+          "type": "string",
+          "const": "running",
+          "description": "Copying and verifying."
+        },
+        {
+          "type": "string",
+          "const": "pausing",
+          "description": "A pause was requested; stopping at the next buffer boundary."
+        },
+        {
+          "type": "string",
+          "const": "paused",
+          "description": "Stopped and resumable (`job.resume`)."
+        },
+        {
+          "type": "string",
+          "const": "refused",
+          "description": "Preflight refused the job. Nothing was written."
+        },
+        {
+          "type": "string",
+          "const": "finished",
+          "description": "The run ended: see `outcome` (it may still be partial or failed)."
+        },
+        {
+          "type": "string",
+          "const": "error",
+          "description": "An internal error (journal, I/O on the data folder) ended the run."
+        }
+      ],
+      "description": "Live state of a job, as the daemon knows it."
+    },
+    "ListParams": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Default 20.",
+          "default": null
+        }
+      }
+    },
+    "OffloadRequest": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "description": "The card or folder to offload. Absolute."
+        },
+        "destinations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PresetDest"
+          },
+          "description": "Destinations, after the preset's own.",
+          "default": []
+        },
+        "preset": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PresetRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Folder template between each destination and the card, e.g.\n`{production}/{date:%Y%m%d}_Day{shootday:02}/{camera}`.",
+          "default": null
+        },
+        "tokens": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Token values; override the preset's.",
+          "default": {}
+        },
+        "date": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Shoot day for `{date}`, `YYYY-MM-DD`. Default: today.",
+          "default": null
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VerifyMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "hash": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/HashAlgo"
+          },
+          "description": "The first is used for verification.",
+          "default": null
+        },
+        "copies": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Verified copies on separate drives needed for SAFE TO FORMAT.",
+          "default": null
+        },
+        "legacy_mhl": {
+          "type": "boolean",
+          "default": false
+        },
+        "existing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExistingFolder"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "unknown_devices_sign_off": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Initials: count drives that report no identity as separate devices.",
+          "default": null
+        },
+        "reports": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/ReportFormat"
+          },
+          "description": "Report formats. Empty list: no reports. Default: all.",
+          "default": null
+        },
+        "chunk_mib": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "I/O buffer size in MiB (1–256). Default 8.",
+          "default": null
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "description": "`job.plan` / `job.start`: an offload, exactly as the CLI's `offload`\noptions describe it. Fields left out come from the preset, then the\ndefaults."
+    },
+    "Outcome": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "cancelled"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "verified",
+          "description": "Every file verified on every destination (and on the source, in\n`source+dest`)."
+        },
+        {
+          "type": "string",
+          "const": "copied_unverified",
+          "description": "Every file copied, nothing failed, but `inline` mode: not verified."
+        },
+        {
+          "type": "string",
+          "const": "partial",
+          "description": "Nothing failed, but some work is missing (a destination is lost or\nfull). Resume to finish."
+        },
+        {
+          "type": "string",
+          "const": "paused",
+          "description": "Stopped (paused, interrupted, source lost). Resume to finish."
+        },
+        {
+          "type": "string",
+          "const": "failed",
+          "description": "At least one file failed somewhere."
+        }
+      ]
+    },
+    "PhysicalDevice": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "disk"
+            },
+            "id": {
+              "type": "string",
+              "description": "Stable identity: `serial:…`, `wwid:…`, `uuid:…`, or, when the\ndevice reports none, `bsd:…` / `dev:…` / `drive:…` (the OS name,\nonly stable while the disk stays attached)."
+            },
+            "bsd_or_kernel_name": {
+              "type": "string",
+              "description": "macOS BSD name of the whole disk (`disk4`), Linux kernel name\n(`sda`, `nvme0n1`), Windows `PhysicalDriveN`."
+            },
+            "rotational": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "description": "Spinning disk? `None` when the OS doesn't say."
+            },
+            "removable": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "description": "Removable or ejectable media? `None` when the OS doesn't say."
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "bsd_or_kernel_name"
+          ],
+          "description": "A local disk (whole disk, never a partition or volume)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "network"
+            },
+            "server": {
+              "type": "string"
+            },
+            "share": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "server",
+            "share"
+          ],
+          "description": "A network share. Shares on the same server count as one device."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            },
+            "hint": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "hint"
+          ],
+          "description": "Identity could not be established. Conservative: same as any other\n`Unknown`."
+        }
+      ],
+      "description": "One physical device a path lives on."
+    },
+    "Plan": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "description": "Canonical source path."
+        },
+        "roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "`<dest>/<path>/<card>` per destination."
+        },
+        "files": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "mode": {
+          "$ref": "#/$defs/VerifyMode"
+        },
+        "algos": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HashAlgo"
+          }
+        },
+        "copies": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "tokens": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Token values used for naming."
+        },
+        "reports": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReportFormat"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Warning"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Naming warnings, e.g. a card label that doesn't match the preset's\npattern."
+        },
+        "refusal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Refusal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set when preflight would refuse the job."
+        }
+      },
+      "required": [
+        "source",
+        "roots",
+        "files",
+        "bytes",
+        "mode",
+        "algos",
+        "copies",
+        "tokens",
+        "reports",
+        "warnings",
+        "notes"
+      ],
+      "description": "`job.plan`: what `job.start` would do. Nothing is written."
+    },
+    "Preset": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "color": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Display colour for UIs (`#rrggbb`)."
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Folder template between each destination and the card folder."
+        },
+        "destinations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PresetDest"
+          },
+          "default": []
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hash": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "copies": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "legacy_mhl": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "existing": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "When the card folder already exists: \"merge\" (default), \"suffix\" or\n\"fail\"."
+        },
+        "reports": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "card_pattern": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A regex the card label should match (reel-name typo guard, §5.5)."
+        },
+        "tokens": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "camera_rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CameraRule"
+          },
+          "default": []
+        }
+      },
+      "description": "A preset file (TOML). Every field is optional; the command line wins.\n\n```toml\nname = \"Feature\"\ncolor = \"#e8590c\"\npath = \"{production}/{date:%Y%m%d}_Day{shootday:02}/{camera}\"\n# Paths, or drives by volume label / UUID (mount points and drive\n# letters change; labels and UUIDs don't). `path` is a folder on it.\ndestinations = [\n  \"/Volumes/RAID_01\",\n  { volume = \"SHUTTLE_1\" },\n  { uuid = \"9F4C2E1A-7B3D-4E8F-A1C2-3D4E5F607182\", path = \"Offloads\" },\n]\nmode = \"source+dest\"\nhash = [\"xxh64\", \"md5\"]\ncopies = 2\nlegacy_mhl = true\nexisting = \"merge\"               # or \"suffix\", \"fail\"\nreports = [\"txt\", \"csv\", \"json\"]\ncard_pattern = \"^[A-Z]\\\\d{3}$\"   # warn when a card label doesn't match\n\n[tokens]\nproduction = \"NightShoot\"\nshootday = \"3\"\n\n[[camera_rules]]                 # first match wins\npattern = \"^A\\\\d{3}\"\ncamera = \"A\"\n```"
+    },
+    "PresetDest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "title": "path"
+        },
+        {
+          "$ref": "#/$defs/VolumeDest",
+          "title": "volume"
+        }
+      ],
+      "description": "A preset destination: a path, or a drive named by volume label or UUID\nplus an optional folder on it."
+    },
+    "PresetInfo": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "File name without `.toml`; what `preset.get` takes."
+        },
+        "display_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The preset's own display name."
+        },
+        "color": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Set when the file cannot be parsed."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "description": "One preset in `preset.list`."
+    },
+    "PresetName": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "PresetRef": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "inline": {
+              "$ref": "#/$defs/Preset"
+            }
+          },
+          "required": [
+            "inline"
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "description": "A preset by name (`preset.list`) or given in full."
+    },
+    "PresetSave": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Letters, digits, `-`, `_` and spaces."
+        },
+        "preset": {
+          "$ref": "#/$defs/Preset"
+        }
+      },
+      "required": [
+        "name",
+        "preset"
+      ]
+    },
+    "Progress": {
+      "type": "object",
+      "properties": {
+        "stage": {
+          "$ref": "#/$defs/Stage"
+        },
+        "done_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "total_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "bytes_per_sec": {
+          "type": "number",
+          "format": "double",
+          "description": "Average over the current stage."
+        },
+        "eta_secs": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "description": "Seconds left in the current stage, when it can be estimated."
+        },
+        "limiting_stage": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The stage that limits throughput (read, write or hash). Not measured\nyet: always `null` in 1.0."
+        }
+      },
+      "required": [
+        "stage",
+        "done_bytes",
+        "total_bytes",
+        "bytes_per_sec"
+      ]
+    },
+    "ReadError": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "error"
+      ]
+    },
+    "Refusal": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "Stable machine-readable name, e.g. `no_space`, `target_exists`."
+        },
+        "message": {
+          "type": "string",
+          "description": "Human-readable explanation."
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ],
+      "description": "Why preflight refused a job (plan §5.1)."
+    },
+    "ReportFormat": {
+      "type": "string",
+      "enum": [
+        "txt",
+        "csv",
+        "json"
+      ]
+    },
+    "ReportWritten": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "description": "Where a report went, or why it could not be written."
+    },
+    "RpcError": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "message": {
+          "type": "string"
+        },
+        "data": true
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "SafeToFormat": {
+      "type": "object",
+      "properties": {
+        "safe": {
+          "type": "boolean"
+        },
+        "required": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Copies needed (the job's `min_copies`)."
+        },
+        "counted_copies": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Verified copies with an MHL that count: on distinct physical devices,\nnot on the source's device."
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Empty when safe."
+        },
+        "unknown_devices_sign_off": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Initials of whoever signed off on counting drives of unknown identity\nas separate devices, when that sign-off was given for the job."
+        },
+        "counted_on_sign_off": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Copies that only count because of that sign-off."
+        }
+      },
+      "required": [
+        "safe",
+        "required",
+        "counted_copies",
+        "reasons",
+        "counted_on_sign_off"
+      ]
+    },
+    "SearchParams": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Substring, or a pattern with `*` and `?`."
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Default 50.",
+          "default": null
+        }
+      },
+      "required": [
+        "query"
+      ]
+    },
+    "ShutdownParams": {
+      "type": "object",
+      "properties": {
+        "force": {
+          "type": "boolean",
+          "description": "Shut down even while jobs run: they are paused first and stay\nresumable. Without it, a busy daemon refuses (`BUSY`).",
+          "default": false
+        }
+      },
+      "description": "`daemon.shutdown`."
+    },
+    "SizeMismatch": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "expected": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "actual": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "path",
+        "expected",
+        "actual"
+      ]
+    },
+    "Stage": {
+      "type": "string",
+      "enum": [
+        "scan",
+        "preflight",
+        "copy",
+        "verify",
+        "done"
+      ]
+    },
+    "Started": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Naming warnings (as in `Plan::notes`).",
+          "default": []
+        }
+      },
+      "required": [
+        "job_id"
+      ]
+    },
+    "SubscribeParams": {
+      "type": "object",
+      "properties": {
+        "topics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Topic"
+          },
+          "description": "Empty: every topic.",
+          "default": []
+        },
+        "job_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Only events of this job (job topics) or verify task.",
+          "default": null
+        },
+        "since_seq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Replay the buffered events after this sequence number first\n(reconnect). See `Subscribed::missed`.",
+          "default": null
+        }
+      },
+      "description": "`subscribe`: events then arrive as `event` notifications on this\nconnection."
+    },
+    "Subscribed": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The sequence number of the last event before this subscription\n(replayed events included)."
+        },
+        "missed": {
+          "type": "boolean",
+          "description": "Some events after `since_seq` are no longer buffered: re-fetch state\nwith `job.get` / `job.list`."
+        }
+      },
+      "required": [
+        "seq",
+        "missed"
+      ]
+    },
+    "SyncMethod": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "full_fsync",
+          "description": "macOS `F_FULLFSYNC`: also flushes the drive's own write cache."
+        },
+        {
+          "type": "string",
+          "const": "fsync",
+          "description": "`fsync`: a full flush on Linux. On macOS only used when the filesystem\nrefuses `F_FULLFSYNC` (some network/FUSE filesystems)."
+        },
+        {
+          "type": "string",
+          "const": "flush_file_buffers",
+          "description": "Windows `FlushFileBuffers`."
+        }
+      ],
+      "description": "How a file's data was flushed to stable storage. Recorded in reports."
+    },
+    "Timings": {
+      "type": "object",
+      "properties": {
+        "copy": {
+          "type": "number",
+          "format": "double",
+          "description": "Seconds."
+        },
+        "verify": {
+          "type": "number",
+          "format": "double",
+          "description": "Seconds."
+        }
+      },
+      "required": [
+        "copy",
+        "verify"
+      ]
+    },
+    "Topic": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "jobs",
+          "description": "Every `job.*`, `file.*`, `destination.*`, `preflight.*` and `card.*`\nevent."
+        },
+        {
+          "type": "string",
+          "const": "volumes",
+          "description": "`volume.mounted` / `volume.unmounted`."
+        },
+        {
+          "type": "string",
+          "const": "verify",
+          "description": "`verify.*`."
+        }
+      ]
+    },
+    "VerifyMode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "dest",
+          "description": "Uncached readback of every destination file."
+        },
+        {
+          "type": "string",
+          "const": "source-dest",
+          "description": "`Dest` plus an independent uncached second read of the source."
+        },
+        {
+          "type": "string",
+          "const": "inline",
+          "description": "Hash during copy only. Never counts as verified."
+        }
+      ],
+      "description": "Verification mode (plan §3.3)."
+    },
+    "VerifyParams": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "The folder that contains `ascmhl/`. Absolute."
+        }
+      },
+      "required": [
+        "path"
+      ]
+    },
+    "VerifyRef": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id"
+      ]
+    },
+    "VerifyResult": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "verified": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "missing": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "new_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "size_mismatches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SizeMismatch"
+          }
+        },
+        "hash_mismatches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HashMismatch"
+          }
+        },
+        "unverifiable": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "read_errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReadError"
+          }
+        },
+        "chain_issues": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reference_issues": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "report": {
+          "type": "string",
+          "description": "The full human-readable report."
+        }
+      },
+      "required": [
+        "ok",
+        "verified",
+        "missing",
+        "new_files",
+        "size_mismatches",
+        "hash_mismatches",
+        "unverifiable",
+        "read_errors",
+        "chain_issues",
+        "reference_issues",
+        "report"
+      ],
+      "description": "The outcome of a folder verification (paths relative to the folder)."
+    },
+    "VerifyStarted": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id"
+      ]
+    },
+    "VerifyState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "running"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "ok",
+          "description": "Every file matches the history."
+        },
+        {
+          "type": "string",
+          "const": "mismatch",
+          "description": "Something is missing, new, different or unreadable."
+        },
+        {
+          "type": "string",
+          "const": "error",
+          "description": "The history could not be read at all."
+        }
+      ]
+    },
+    "VerifyTask": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/VerifyState"
+        },
+        "files_done": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "When the history could not be read."
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VerifyResult"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "task_id",
+        "path",
+        "state",
+        "files_done"
+      ]
+    },
+    "Volume": {
+      "type": "object",
+      "properties": {
+        "mount": {
+          "type": "string"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uuid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "As the OS reports it: macOS DiskArbitration volume UUID, Linux\n`/dev/disk/by-uuid` (filesystem UUID or FAT/exFAT serial), Windows\nvolume GUID."
+        },
+        "fs": {
+          "$ref": "#/$defs/FsType"
+        }
+      },
+      "required": [
+        "mount",
+        "fs"
+      ],
+      "description": "True if `a` and `b` share a physical device, or if both contain\n[`PhysicalDevice::Unknown`] (unknown identity is never proof of a\ndistinct device). Two network shares on the same server overlap.\nA mounted volume and the names a preset can use for it (plan §4, §5.4:\ndestinations by volume label or UUID, never by drive letter or mount\npoint)."
+    },
+    "VolumeDest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "volume": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Volume label, e.g. `SHUTTLE_1`."
+        },
+        "uuid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Volume UUID (macOS, Linux) or volume GUID (Windows). Wins over the\nlabel when both are given."
+        },
+        "path": {
+          "type": "string",
+          "description": "Folder on that volume (relative). Default: its root.",
+          "default": ""
+        }
+      }
+    },
+    "Warning": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "same_device"
+            },
+            "destinations": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "destinations"
+          ],
+          "description": "Destinations on one physical device (same volume, same APFS\ncontainer, same disk or same server): they count as ONE copy."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "destination_on_source_device"
+            },
+            "destination": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "destination"
+          ],
+          "description": "A destination on the source's own physical device is not a backup."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown_device"
+            },
+            "path": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "reason"
+          ],
+          "description": "The physical device of a path could not be identified; it counts as\nthe same device as any other unknown one."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "source_history"
+            },
+            "folders": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "added_algos": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Algorithms added to the job so every recorded hash can be checked."
+            }
+          },
+          "required": [
+            "kind",
+            "folders",
+            "added_algos"
+          ],
+          "description": "The card carries MHL history: every file is checked against it."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "missing_from_history"
+            },
+            "count": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "examples": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "count",
+            "examples"
+          ],
+          "description": "Files listed in the card's MHL history that are not on the card."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "already_offloaded"
+            },
+            "jobs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "jobs"
+          ],
+          "description": "A card with exactly these contents was offloaded before."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "mhl_not_written"
+            },
+            "destination": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "destination",
+            "reason"
+          ],
+          "description": "An MHL could not be written on a destination."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "symlinks_skipped"
+            },
+            "count": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "count"
+          ],
+          "description": "Symlinks on the source are not followed or copied."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "zero_byte_files"
+            },
+            "count": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "count"
+          ],
+          "description": "Zero-byte files are often a camera fault (plan §5.2)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "merging"
+            },
+            "root": {
+              "type": "string"
+            },
+            "existing_files": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "root",
+            "existing_files"
+          ],
+          "description": "The card folder already exists on a destination: Wrangle copies into\nit, re-hashing the files already there instead of trusting them."
+        }
+      ]
+    }
+  }
+}

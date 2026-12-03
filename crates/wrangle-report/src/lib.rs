@@ -79,8 +79,11 @@ pub fn local_time(unix: i64) -> String {
         .unwrap_or_else(|| unix.to_string())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
+#[schemars(rename = "ReportFormat")]
 pub enum Format {
     Txt,
     Csv,
@@ -274,7 +277,7 @@ pub fn txt(r: &JobReport, m: &Meta) -> String {
     kv(&mut o, "Created", &local_time(r.created_unix));
     kv(&mut o, "Finished", &local_time(r.finished_unix));
     kv(&mut o, "Report written", &m.written);
-    kv(&mut o, "Wrangle", r.wrangle_version);
+    kv(&mut o, "Wrangle", &r.wrangle_version);
     kv(&mut o, "Machine", &m.hostname);
     kv(&mut o, "User", &m.user);
     kv(&mut o, "OS", &m.os);
@@ -530,7 +533,8 @@ pub fn json(r: &JobReport, m: &Meta) -> String {
 }
 
 /// Where a report went, or why it could not be written.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "ReportWritten")]
 pub struct Written {
     pub path: PathBuf,
     pub error: Option<String>,

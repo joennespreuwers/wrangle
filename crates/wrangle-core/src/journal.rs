@@ -21,7 +21,7 @@ use wrangle_io::SyncMethod;
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 /// Upgrades a version-1 journal (Phase 1 development builds).
 const MIGRATE_1_TO_2: &str = r#"
@@ -40,6 +40,11 @@ const MIGRATE_3_TO_4: &str = r#"
 ALTER TABLE file_dest ADD COLUMN preexisting INTEGER NOT NULL DEFAULT 0;
 "#;
 
+/// Version 5: the report of each job's last run (the daemon serves it).
+const MIGRATE_4_TO_5: &str = r#"
+ALTER TABLE jobs ADD COLUMN report_json TEXT;
+"#;
+
 const SCHEMA: &str = r#"
 CREATE TABLE jobs (
     id            TEXT PRIMARY KEY,
@@ -54,7 +59,8 @@ CREATE TABLE jobs (
     fingerprint   TEXT NOT NULL,
     phase         TEXT NOT NULL,
     reason        TEXT,
-    options_json  TEXT NOT NULL DEFAULT '{}'
+    options_json  TEXT NOT NULL DEFAULT '{}',
+    report_json   TEXT
 );
 CREATE TABLE destinations (
     job_id      TEXT NOT NULL REFERENCES jobs(id),
@@ -223,7 +229,7 @@ pub struct FileRow {
 }
 
 /// One file found by [`Journal::find`], with every copy of it.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct CatalogueHit {
     pub job_id: String,
     #[serde(skip)]
@@ -239,7 +245,7 @@ pub struct CatalogueHit {
     pub copies: Vec<CatalogueCopy>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct CatalogueCopy {
     /// The card folder on that destination.
     pub root: String,
@@ -252,12 +258,33 @@ pub struct CatalogueCopy {
 }
 
 /// One line of `wrangle status`.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct JobSummary {
     pub id: String,
     pub source: String,
+    /// running, paused, completed or cancelled.
     pub phase: String,
     pub reason: Option<String>,
+    /// Unix seconds.
+    #[serde(default)]
+    pub created_unix: i64,
+}
+
+/// A card (by content fingerprint) and its most recent job: the card wall.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct CardSummary {
+    /// Sorted paths, sizes and mtimes of the card's files, hashed.
+    pub fingerprint: String,
+    /// Source path of the most recent job.
+    pub source: String,
+    /// The most recent job of this card.
+    pub job_id: String,
+    pub phase: String,
+    pub created_unix: i64,
+    /// Every job of this card, most recent first.
+    pub jobs: Vec<String>,
+    /// The verdict of the most recent run, when it reached the end.
+    pub safe_to_format: Option<crate::SafeToFormat>,
 }
 
 /// The whole persisted state of a job, loaded into memory.
@@ -538,7 +565,10 @@ impl Journal {
             if v < 3 {
                 conn.execute_batch(MIGRATE_2_TO_3)?;
             }
-            conn.execute_batch(MIGRATE_3_TO_4)?;
+            if v < 4 {
+                conn.execute_batch(MIGRATE_3_TO_4)?;
+            }
+            conn.execute_batch(MIGRATE_4_TO_5)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if v != SCHEMA_VERSION {
             return Err(conv_err(format!(
@@ -855,7 +885,7 @@ impl Journal {
     /// most recent first: "this card was already offloaded".
     pub fn completed_jobs_with_fingerprint(&self, fingerprint: &str) -> Result<Vec<JobSummary>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, source_display, phase, reason FROM jobs \
+            "SELECT id, source_display, phase, reason, created_unix FROM jobs \
              WHERE fingerprint = ?1 AND phase = 'completed' ORDER BY created_unix DESC, id DESC",
         )?;
         let rows = stmt.query_map(params![fingerprint], |r| {
@@ -864,6 +894,7 @@ impl Journal {
                 source: r.get(1)?,
                 phase: r.get(2)?,
                 reason: r.get(3)?,
+                created_unix: r.get(4)?,
             })
         })?;
         rows.collect()
@@ -961,10 +992,98 @@ impl Journal {
         Ok(hits)
     }
 
+    /// Stores the report of a job's latest run.
+    pub fn save_report(&mut self, r: &crate::JobReport) -> Result<()> {
+        let json = serde_json::to_string(r).map_err(|e| conv_err(e.to_string()))?;
+        self.conn.execute(
+            "UPDATE jobs SET report_json = ?2 WHERE id = ?1",
+            params![r.job_id, json],
+        )?;
+        Ok(())
+    }
+
+    /// The report of a job's latest run. `Ok(None)`: no such job, or it
+    /// never finished a run (or ran before journal version 5).
+    pub fn report(&self, id: &str) -> Result<Option<crate::JobReport>> {
+        let json: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT report_json FROM jobs WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match json.flatten() {
+            Some(j) => serde_json::from_str(&j)
+                .map(Some)
+                .map_err(|e| conv_err(format!("stored report of {id}: {e}"))),
+            None => Ok(None),
+        }
+    }
+
+    /// Marks jobs left `running` (the process that ran them died) as
+    /// paused, so they can be resumed. Returns their ids.
+    pub fn interrupt_running(&mut self, reason: &str) -> Result<Vec<String>> {
+        let ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM jobs WHERE phase = 'running'")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<Result<_>>()?
+        };
+        for id in &ids {
+            self.set_phase(id, JobPhase::Paused, Some(reason))?;
+        }
+        Ok(ids)
+    }
+
+    /// Cards seen since `since_unix`, most recently offloaded first, with
+    /// the verdict of each card's latest job.
+    pub fn cards(&self, since_unix: i64, limit: usize) -> Result<Vec<CardSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT fingerprint, source_display, id, phase, created_unix, report_json FROM jobs \
+             WHERE created_unix >= ?1 ORDER BY created_unix DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![since_unix], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        let mut cards: Vec<CardSummary> = Vec::new();
+        for row in rows {
+            let (fp, source, id, phase, created, report) = row?;
+            if let Some(c) = cards.iter_mut().find(|c| c.fingerprint == fp) {
+                c.jobs.push(id);
+                continue;
+            }
+            if cards.len() >= limit {
+                continue;
+            }
+            let safe = report
+                .and_then(|j| serde_json::from_str::<crate::JobReport>(&j).ok())
+                .map(|r| r.safe_to_format);
+            cards.push(CardSummary {
+                fingerprint: fp,
+                source,
+                job_id: id.clone(),
+                phase,
+                created_unix: created,
+                jobs: vec![id],
+                safe_to_format: safe,
+            });
+        }
+        Ok(cards)
+    }
+
     /// Most recent first.
     pub fn list_jobs(&self, limit: usize) -> Result<Vec<JobSummary>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, source_display, phase, reason FROM jobs \
+            "SELECT id, source_display, phase, reason, created_unix FROM jobs \
              ORDER BY created_unix DESC, id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| {
@@ -973,6 +1092,7 @@ impl Journal {
                 source: r.get(1)?,
                 phase: r.get(2)?,
                 reason: r.get(3)?,
+                created_unix: r.get(4)?,
             })
         })?;
         rows.collect()

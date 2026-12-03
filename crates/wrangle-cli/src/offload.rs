@@ -1,17 +1,19 @@
-//! `wrangle offload`: build the job from the command line and an optional
-//! preset, preview it (`--dry-run`), run it, write reports.
+//! `wrangle offload`: turn the command line (and an optional preset file)
+//! into an API request, preview it (`--dry-run`) or run it.
 
-use crate::run;
+use crate::{conn, follow};
 use clap::Args;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
-use wrangle_core::journal::Journal;
-use wrangle_core::naming::{self, Preset, PresetDest, ResolvedDest, Tokens};
-use wrangle_core::{ExistingFolder, JobError, JobSpec, RunOptions, VerifyMode};
-use wrangle_hash::HashAlgo;
-use wrangle_report::Format;
+use wrangle_api::client::{Client, ClientError};
+use wrangle_api::endpoint::absolute;
+use wrangle_api::{
+    method, ExistingFolder, HashAlgo, OffloadRequest, Plan, PresetDest, PresetRef, ReportFormat,
+    VerifyMode,
+};
+use wrangle_core::naming::Preset;
 
 #[derive(Args)]
 pub struct OffloadArgs {
@@ -22,10 +24,10 @@ pub struct OffloadArgs {
     /// `wrangle volumes`).
     #[arg(short, long = "dest")]
     dest: Vec<PathBuf>,
-    /// A preset file (TOML): destinations, folder template, tokens, hashes,
-    /// mode, reports. Command-line options override it.
+    /// A preset: a TOML file, or the name of one saved in the daemon's
+    /// presets folder. Command-line options override it.
     #[arg(short, long)]
-    preset: Option<PathBuf>,
+    preset: Option<String>,
     /// Folder template between each destination and the card, e.g.
     /// "{production}/{date:%Y%m%d}_Day{shootday:02}/{camera}".
     #[arg(long)]
@@ -48,7 +50,7 @@ pub struct OffloadArgs {
     /// Verified copies on separate physical drives needed for SAFE TO
     /// FORMAT. Default: 2.
     #[arg(long)]
-    copies: Option<usize>,
+    copies: Option<u32>,
     /// Also write a legacy MHL 1.1 file next to the ASC MHL history.
     #[arg(long)]
     legacy_mhl: bool,
@@ -70,257 +72,172 @@ pub struct OffloadArgs {
     /// Show the final paths, tokens and preflight result; write nothing.
     #[arg(long)]
     dry_run: bool,
+    /// Start the offload and return at once; follow it with
+    /// `wrangle watch <job>`.
+    #[arg(long)]
+    detach: bool,
     /// I/O buffer size in MiB.
     #[arg(long, default_value_t = 8)]
-    chunk_mib: usize,
+    chunk_mib: u32,
 }
 
-#[derive(Debug)]
-pub struct Built {
-    pub spec: JobSpec,
-    pub formats: Vec<Format>,
-    pub notes: Vec<String>,
-}
-
-fn parse_formats(list: &[String]) -> Result<Vec<Format>, String> {
-    if list.iter().any(|f| f.eq_ignore_ascii_case("none")) {
-        return Ok(Vec::new());
-    }
-    let mut v = Vec::new();
-    for f in list {
-        let f = Format::from_str(f.trim())?;
-        if !v.contains(&f) {
-            v.push(f);
-        }
-    }
-    Ok(v)
-}
-
-/// Merges preset and command line into a job.
-pub fn build(a: &OffloadArgs) -> Result<Built, String> {
-    build_with(a, &|| {
-        wrangle_io::volumes().map_err(|e| format!("cannot list mounted volumes: {e}"))
-    })
-}
-
-/// [`build`] with the mounted volumes supplied (tests).
-pub fn build_with(
-    a: &OffloadArgs,
-    volumes: &dyn Fn() -> Result<Vec<wrangle_io::Volume>, String>,
-) -> Result<Built, String> {
+/// The API request for these arguments. A preset that is a file is sent
+/// inline; a bare name refers to one saved in the daemon.
+pub fn request(a: &OffloadArgs) -> Result<OffloadRequest, String> {
     let preset = match &a.preset {
-        Some(p) => Preset::load(p)?,
-        None => Preset::default(),
-    };
-    let mut notes = Vec::new();
-    let template = a.path.clone().or(preset.path.clone());
-    let per_dest = template.as_deref().is_some_and(naming::uses_dest_name);
-    let by_volume = preset
-        .destinations
-        .iter()
-        .any(|d| matches!(d, PresetDest::Volume(_)));
-    let vols = if by_volume || per_dest {
-        volumes()?
-    } else {
-        Vec::new()
-    };
-    let mut resolved: Vec<ResolvedDest> =
-        naming::resolve_destinations(&preset.destinations, &vols)?;
-    for d in &a.dest {
-        if !resolved.iter().any(|r| &r.path == d) {
-            resolved.push(ResolvedDest {
-                path: d.clone(),
-                name: naming::dest_name(d, &vols),
-            });
+        None => None,
+        Some(p) => {
+            let path = PathBuf::from(p);
+            let is_file = path.extension().is_some_and(|e| e == "toml")
+                || p.contains(std::path::MAIN_SEPARATOR)
+                || path.exists();
+            if is_file {
+                Some(PresetRef::Inline(Preset::load(&path)?))
+            } else {
+                Some(PresetRef::Name(p.clone()))
+            }
         }
-    }
-    let dests: Vec<PathBuf> = resolved.iter().map(|r| r.path.clone()).collect();
-    if dests.is_empty() {
-        return Err(
-            "no destination: give --dest (repeatable) or a preset with destinations".into(),
-        );
-    }
-
-    let mut custom: BTreeMap<String, String> = preset.tokens.clone();
+    };
+    let mut tokens = BTreeMap::new();
     for t in &a.token {
         let (k, v) = t
             .split_once('=')
             .ok_or_else(|| format!("--token {t:?}: use NAME=VALUE"))?;
-        custom.insert(k.trim().to_string(), v.to_string());
+        tokens.insert(k.trim().to_string(), v.to_string());
     }
-    let date = match &a.date {
-        Some(d) => naming::parse_date(d)?,
-        None => naming::today(),
-    };
-    let label = a
-        .source
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let camera = preset.camera_for(&label);
-    if let Some(w) = preset.check_card_label(&label) {
-        notes.push(w);
-    }
-    let tokens = Tokens::for_card(&a.source, date, camera, &custom);
-    let subfolders: Vec<PathBuf> = match &template {
-        Some(t) if per_dest => resolved
-            .iter()
-            .map(|r| tokens.for_dest(&r.name).expand(t))
-            .collect::<Result<_, _>>()?,
-        Some(t) => vec![tokens.expand(t)?],
-        None => vec![PathBuf::new()],
-    };
-
-    let mut spec = JobSpec::new(&a.source, dests);
-    spec.subfolder = subfolders[0].clone();
-    if per_dest {
-        spec.subfolders = subfolders;
-    }
-    spec.existing = match (&a.existing, &preset.existing) {
-        (Some(e), _) => *e,
-        (None, Some(e)) => {
-            ExistingFolder::from_str(e).map_err(|e| format!("preset existing: {e}"))?
+    let reports = match &a.report {
+        None => None,
+        Some(list) if list.iter().any(|f| f.eq_ignore_ascii_case("none")) => Some(Vec::new()),
+        Some(list) => {
+            let mut v = Vec::new();
+            for f in list {
+                let f = ReportFormat::from_str(f.trim())?;
+                if !v.contains(&f) {
+                    v.push(f);
+                }
+            }
+            Some(v)
         }
-        (None, None) => ExistingFolder::Merge,
     };
-    spec.unknown_devices_sign_off = a
-        .unknown_drives_are_separate
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    if let Some(m) = a.mode {
-        spec.mode = m;
-    } else if let Some(m) = &preset.mode {
-        spec.mode = VerifyMode::from_str(m).map_err(|e| format!("preset mode: {e}"))?;
-    }
-    if let Some(h) = &a.hash {
-        spec.algos = h.clone();
-    } else if let Some(h) = &preset.hash {
-        spec.algos = h
+    Ok(OffloadRequest {
+        source: absolute(&a.source),
+        destinations: a
+            .dest
             .iter()
-            .map(|x| HashAlgo::from_str(x).map_err(|e| format!("preset hash: {e}")))
-            .collect::<Result<_, _>>()?;
-    }
-    if spec.algos.is_empty() {
-        return Err("no hash algorithm given".into());
-    }
-    spec.min_copies = a.copies.or(preset.copies).unwrap_or(2).max(1);
-    spec.legacy_mhl = a.legacy_mhl || preset.legacy_mhl.unwrap_or(false);
-    spec.chunk_size = a.chunk_mib.clamp(1, 256) << 20;
-    // Only the tokens that name things go into reports.
-    let mut shown = tokens.values.clone();
-    shown.insert("date".into(), date.format("%Y-%m-%d").to_string());
-    if let Some(n) = &preset.name {
-        shown.insert("preset".into(), n.clone());
-    }
-    spec.tokens = shown;
-
-    let formats = match (&a.report, &preset.reports) {
-        (Some(r), _) => parse_formats(r)?,
-        (None, Some(r)) => parse_formats(r)?,
-        (None, None) => Format::ALL.to_vec(),
-    };
-    Ok(Built {
-        spec,
-        formats,
-        notes,
+            .map(|d| PresetDest::Path(absolute(d)))
+            .collect(),
+        preset,
+        path: a.path.clone(),
+        tokens,
+        date: a.date.clone(),
+        mode: a.mode,
+        hash: a.hash.clone(),
+        copies: a.copies,
+        legacy_mhl: a.legacy_mhl,
+        existing: a.existing,
+        unknown_devices_sign_off: a.unknown_drives_are_separate.clone(),
+        reports,
+        chunk_mib: Some(a.chunk_mib),
     })
 }
 
-pub fn offload(a: OffloadArgs, journal: &mut Journal, library: &Path, json: bool) -> ExitCode {
-    let built = match build(&a) {
-        Ok(b) => b,
-        Err(e) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "outcome": "usage_error", "error": e })
-                );
-            } else {
-                eprintln!("{e}");
-            }
-            return ExitCode::from(1);
+fn usage_error(e: &str, json: bool) -> ExitCode {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "outcome": "usage_error", "error": e })
+        );
+    } else {
+        eprintln!("{e}");
+    }
+    ExitCode::from(1)
+}
+
+pub fn offload(c: &mut Client, a: OffloadArgs, json: bool) -> ExitCode {
+    let req = match request(&a) {
+        Ok(r) => r,
+        Err(e) => return usage_error(&e, json),
+    };
+    if a.dry_run {
+        return dry_run(c, &req, json);
+    }
+    follow::start(c, &req, a.detach, json)
+}
+
+fn dry_run(c: &mut Client, req: &OffloadRequest, json: bool) -> ExitCode {
+    let p: Plan = match c.call(method::JOB_PLAN, req) {
+        Ok(p) => p,
+        Err(ClientError::Rpc(e)) if e.code == wrangle_api::code::BAD_REQUEST => {
+            return usage_error(&e.message, json)
         }
+        Err(e) => return conn::fail(&e.to_string(), json),
     };
     if !json {
-        for n in &built.notes {
+        for n in &p.notes {
             eprintln!("  WARNING: {n}");
         }
     }
-    if a.dry_run {
-        return dry_run(&built, journal, json);
+    if let Some(r) = &p.refusal {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({ "outcome": "preflight_refused", "kind": r.kind, "error": r.message })
+            );
+        } else {
+            eprintln!("preflight refused:\n  {}", r.message);
+        }
+        return ExitCode::from(4);
     }
-    let Built { spec, formats, .. } = built;
-    run(json, &formats, Some(library), |opts, on_event| {
-        wrangle_core::start(&spec, journal, opts, on_event)
-    })
-}
-
-fn dry_run(b: &Built, journal: &Journal, json: bool) -> ExitCode {
-    let res = wrangle_core::preview(&b.spec, journal, &RunOptions::default(), &mut |_| {});
-    match res {
-        Ok(p) => {
-            if json {
-                let v = serde_json::json!({
-                    "outcome": "dry_run",
-                    "preview": p,
-                    "tokens": b.spec.tokens,
-                    "notes": b.notes,
-                    "reports": b.formats,
-                });
-                println!("{}", serde_json::to_string_pretty(&v).expect("json"));
-                return ExitCode::SUCCESS;
-            }
-            println!("DRY RUN: nothing was written.\n");
-            println!("source:  {}", p.source.display());
-            println!(
-                "         {} files, {}",
-                p.files,
-                crate::human(p.bytes as f64)
-            );
-            println!("will create:");
-            for r in &p.roots {
-                println!("  {}", r.display());
-            }
-            let algos: Vec<&str> = p.algos.iter().map(|a| a.name()).collect();
-            println!(
-                "mode:    {}   hashes: {}   copies needed: {}",
-                b.spec.mode.as_str(),
-                algos.join(", "),
-                b.spec.min_copies
-            );
-            if !b.spec.tokens.is_empty() {
-                println!("tokens:");
-                for (k, v) in &b.spec.tokens {
-                    println!("  {k:<12} {v}");
-                }
-            }
-            for w in &p.warnings {
-                println!("WARNING: {w}");
-            }
-            for n in &b.notes {
-                println!("WARNING: {n}");
-            }
-            println!("\npreflight passed.");
-            ExitCode::SUCCESS
-        }
-        Err(JobError::Preflight(e)) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "outcome": "preflight_refused", "error": e.to_string() })
-                );
-            } else {
-                eprintln!("preflight refused:\n  {e}");
-            }
-            ExitCode::from(4)
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            ExitCode::from(1)
+    if json {
+        let v = serde_json::json!({
+            "outcome": "dry_run",
+            "preview": {
+                "source": p.source,
+                "roots": p.roots,
+                "files": p.files,
+                "bytes": p.bytes,
+                "algos": p.algos,
+                "warnings": p.warnings,
+            },
+            "tokens": p.tokens,
+            "notes": p.notes,
+            "reports": p.reports,
+        });
+        println!("{}", serde_json::to_string_pretty(&v).expect("json"));
+        return ExitCode::SUCCESS;
+    }
+    println!("DRY RUN: nothing was written.\n");
+    println!("source:  {}", p.source.display());
+    println!(
+        "         {} files, {}",
+        p.files,
+        crate::human(p.bytes as f64)
+    );
+    println!("will create:");
+    for r in &p.roots {
+        println!("  {}", r.display());
+    }
+    let algos: Vec<&str> = p.algos.iter().map(|a| a.name()).collect();
+    println!(
+        "mode:    {}   hashes: {}   copies needed: {}",
+        p.mode.as_str(),
+        algos.join(", "),
+        p.copies
+    );
+    if !p.tokens.is_empty() {
+        println!("tokens:");
+        for (k, v) in &p.tokens {
+            println!("  {k:<12} {v}");
         }
     }
+    for w in &p.warnings {
+        println!("WARNING: {w}");
+    }
+    for n in &p.notes {
+        println!("WARNING: {n}");
+    }
+    println!("\npreflight passed.");
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -334,149 +251,49 @@ mod tests {
         a: OffloadArgs,
     }
 
-    fn vol(mount: &str, label: &str, uuid: &str) -> wrangle_io::Volume {
-        wrangle_io::Volume {
-            mount: mount.into(),
-            label: Some(label.into()),
-            uuid: Some(uuid.into()),
-            fs: wrangle_io::FsType::Exfat,
-        }
-    }
-
-    fn fake_volumes() -> Result<Vec<wrangle_io::Volume>, String> {
-        Ok(vec![
-            vol("/Volumes/SHUTTLE_1", "SHUTTLE_1", "AAAA-1111"),
-            vol("/Volumes/RAID_01", "RAID_01", "BBBB-2222"),
-        ])
-    }
-
     #[test]
-    fn preset_names_drives_by_label_and_uuid_with_dest_name() {
+    fn flags_become_a_request() {
         let dir = tempfile::tempdir().unwrap();
         let preset = dir.path().join("p.toml");
-        std::fs::write(
-            &preset,
-            r#"
-            path = "Day01/{dest_name}"
-            existing = "suffix"
-            destinations = [
-              { volume = "SHUTTLE_1" },
-              { uuid = "bbbb-2222", path = "Offloads" },
-            ]
-            "#,
-        )
-        .unwrap();
+        std::fs::write(&preset, "name = \"Feature\"\n").unwrap();
         let t = T::parse_from([
             "x",
-            "/Volumes/A001",
-            "--preset",
-            preset.to_str().unwrap(),
-            "--unknown-drives-are-separate",
-            " JS ",
-        ]);
-        let b = build_with(&t.a, &fake_volumes).unwrap();
-        assert_eq!(
-            b.spec.destinations,
-            vec![
-                PathBuf::from("/Volumes/SHUTTLE_1"),
-                PathBuf::from("/Volumes/RAID_01/Offloads")
-            ]
-        );
-        assert_eq!(
-            b.spec.subfolders,
-            vec![
-                PathBuf::from("Day01/SHUTTLE_1"),
-                PathBuf::from("Day01/RAID_01")
-            ]
-        );
-        assert_eq!(b.spec.existing, ExistingFolder::Suffix);
-        assert_eq!(b.spec.unknown_devices_sign_off.as_deref(), Some("JS"));
-    }
-
-    #[test]
-    fn unmounted_preset_drive_is_a_clear_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let preset = dir.path().join("p.toml");
-        std::fs::write(&preset, r#"destinations = [{ volume = "SHUTTLE_9" }]"#).unwrap();
-        let t = T::parse_from(["x", "/Volumes/A001", "--preset", preset.to_str().unwrap()]);
-        let e = build_with(&t.a, &fake_volumes).unwrap_err();
-        assert!(e.contains("SHUTTLE_9") && e.contains("not mounted"), "{e}");
-        // A path that escapes the volume is refused.
-        std::fs::write(
-            &preset,
-            r#"destinations = [{ volume = "SHUTTLE_1", path = "../x" }]"#,
-        )
-        .unwrap();
-        assert!(build_with(&t.a, &fake_volumes)
-            .unwrap_err()
-            .contains("relative"));
-    }
-
-    #[test]
-    fn plain_paths_need_no_volume_lookup() {
-        let t = T::parse_from(["x", "/Volumes/A001", "-d", "/tmp/a", "--existing", "fail"]);
-        let b = build_with(&t.a, &|| panic!("volumes not needed")).unwrap();
-        assert!(b.spec.subfolders.is_empty());
-        assert_eq!(b.spec.existing, ExistingFolder::Fail);
-    }
-
-    #[test]
-    fn preset_and_flags_merge() {
-        let dir = tempfile::tempdir().unwrap();
-        let preset = dir.path().join("p.toml");
-        std::fs::write(
-            &preset,
-            r#"
-            name = "Feature"
-            path = "{production}/{date:%Y%m%d}_Day{shootday:02}/{camera}"
-            destinations = ["/Volumes/RAID"]
-            hash = ["md5"]
-            reports = ["csv"]
-            [tokens]
-            production = "Night"
-            shootday = "2"
-            [[camera_rules]]
-            pattern = '^A\d{3}'
-            camera = "A"
-            "#,
-        )
-        .unwrap();
-        let t = T::parse_from([
-            "x",
-            "/Volumes/A003",
+            "A003",
             "-d",
             "/Volumes/SHUTTLE",
             "--preset",
             preset.to_str().unwrap(),
             "--token",
             "shootday=3",
-            "--date",
-            "2026-12-03",
+            "--report",
+            "csv,txt,csv",
+            "--copies",
+            "3",
         ]);
-        let b = build(&t.a).unwrap();
+        let r = request(&t.a).unwrap();
+        assert!(r.source.is_absolute() && r.source.ends_with("A003"));
         assert_eq!(
-            b.spec.destinations,
-            vec![
-                PathBuf::from("/Volumes/RAID"),
-                PathBuf::from("/Volumes/SHUTTLE")
-            ]
+            r.destinations,
+            vec![PresetDest::Path("/Volumes/SHUTTLE".into())]
         );
-        assert_eq!(b.spec.subfolder, PathBuf::from("Night/20261203_Day03/A"));
-        assert_eq!(b.spec.algos, vec![HashAlgo::Md5]);
-        assert_eq!(b.formats, vec![Format::Csv]);
-        assert_eq!(b.spec.tokens["preset"], "Feature");
-        assert_eq!(b.spec.tokens["camera"], "A");
+        assert!(
+            matches!(r.preset, Some(PresetRef::Inline(ref p)) if p.name.as_deref() == Some("Feature"))
+        );
+        assert_eq!(r.tokens["shootday"], "3");
+        assert_eq!(r.reports, Some(vec![ReportFormat::Csv, ReportFormat::Txt]));
+        assert_eq!(r.copies, Some(3));
+
+        let t = T::parse_from(["x", "/A", "--preset", "Feature Day", "--report", "none"]);
+        let r = request(&t.a).unwrap();
+        assert!(matches!(r.preset, Some(PresetRef::Name(ref n)) if n == "Feature Day"));
+        assert_eq!(r.reports, Some(vec![]));
     }
 
     #[test]
-    fn missing_token_is_a_usage_error() {
-        let t = T::parse_from(["x", "/Volumes/A003", "-d", "/tmp", "--path", "{production}"]);
-        assert!(build(&t.a).unwrap_err().contains("--token production="));
-    }
-
-    #[test]
-    fn report_none_disables_reports() {
-        let t = T::parse_from(["x", "/Volumes/A003", "-d", "/tmp", "--report", "none"]);
-        assert!(build(&t.a).unwrap().formats.is_empty());
+    fn bad_flags_are_usage_errors() {
+        let t = T::parse_from(["x", "/A", "--token", "oops"]);
+        assert!(request(&t.a).unwrap_err().contains("NAME=VALUE"));
+        let t = T::parse_from(["x", "/A", "--report", "pdf"]);
+        assert!(request(&t.a).unwrap_err().contains("Phase 2"));
     }
 }

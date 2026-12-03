@@ -87,18 +87,35 @@ what is really on the media, writes ASC MHL, and tells you when the card is
 - Every job goes into a searchable catalogue (`wrangle find`).
 - `--json` on every command for scripting.
 
+**Runs in the background**
+
+- Offloads run in a small background service, `wrangled`. The CLI starts it
+  on first use, and it exits when idle. Closing the terminal, or losing the
+  SSH session, doesn't stop an offload: `wrangle status` lists jobs and
+  `wrangle watch <job>` picks one up again.
+- The CLI and the upcoming macOS app use the same
+  [daemon API](docs/API.md) (JSON-RPC, frozen at 1.0, generated Swift
+  types). Your own tools can use it too.
+
 ## Usage
 
 ```bash
 wrangle offload /Volumes/A001 --dest /Volumes/SHUTTLE_1 --dest /Volumes/RAID_01
 wrangle offload /Volumes/A001 --preset feature.toml --date 2026-12-03 --dry-run
+wrangle offload /Volumes/A001 --dest /Volumes/RAID_01 --detach   # start, return at once
+wrangle watch <job-id>           # follow a running job (or see how it ended)
+wrangle pause <job-id>           # or Ctrl-C while following it
 wrangle resume <job-id>          # after a pause, crash or unplugged drive
 wrangle verify /Volumes/RAID_01/Day03/A001   # re-check a drive against its MHL
 wrangle find A003C012            # which drives hold this clip?
 wrangle status                   # recent jobs
 wrangle volumes                  # drive labels and UUIDs, for presets
 wrangle bench --dest /Volumes/SHUTTLE_1      # reproducible speed test
+wrangle daemon status            # the background service (also: stop, install)
 ```
+
+Set `WRANGLE_HOME` to use another data folder (journal, presets, reports).
+That folder also gets its own daemon.
 
 Exit codes: `0` all verified, `1` usage or internal error, `2` partial (a
 destination dropped out; resume), `3` failed, `4` preflight refused (nothing
@@ -115,6 +132,9 @@ including where Wrangle is slower, are in
 ```bash
 cargo install wrangle
 ```
+
+This installs both `wrangle` and the daemon, `wrangled`. Keep them in the
+same folder, because the CLI starts the `wrangled` next to it.
 
 Or build from source:
 
@@ -148,12 +168,19 @@ Workspace layout:
 
 | Crate | Role |
 |---|---|
-| `wrangle` (`crates/wrangle-cli`) | the `wrangle` command |
+| `wrangle` (`crates/wrangle-cli`) | the `wrangle` command (and the `wrangled` binary) |
+| `wrangled` | the daemon: runs jobs, serves the API, writes reports |
+| `wrangle-api` | the daemon API: types, schema, client (frozen, see `docs/API.md`) |
 | `wrangle-core` | scan, preflight, copy, verify, journal, resume, SAFE TO FORMAT; emits events |
 | `wrangle-io` | platform I/O: uncached reads, full flushes, no-replace rename, device identity |
 | `wrangle-hash` | streaming hashers (xxHash, MD5, SHA-1/256, C4) |
 | `wrangle-mhl` | ASC MHL v1.0 read, write and verify |
 | `wrangle-report` | TXT, CSV and JSON job reports |
+
+The API's schema (`api/wrangle-api.schema.json`) and Swift types
+(`macos/WrangleAPI`) are generated from `wrangle-api`. After changing it,
+run `cargo run -p wrangle-api-gen` and commit the result. CI checks that
+they are current and that the change is additive.
 
 Issues labelled `data-integrity` block releases.
 

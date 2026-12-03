@@ -16,6 +16,7 @@ wrangle-io.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 gethostname = "0.5"
 serde.workspace = true
+schemars.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

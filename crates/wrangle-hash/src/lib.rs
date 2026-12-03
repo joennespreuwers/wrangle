@@ -29,7 +29,19 @@ use md5::Digest as _;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum HashAlgo {
     Xxh64,
@@ -189,10 +201,12 @@ impl Hasher {
 ///
 /// Serde stores `bytes` as lowercase hex for every algorithm (for C4 that is
 /// the hex of the SHA-512, not the C4 ID).
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Digest {
     pub algo: HashAlgo,
+    /// Lowercase hex.
     #[serde(with = "hex_bytes")]
+    #[schemars(with = "String")]
     pub bytes: Vec<u8>,
 }
 

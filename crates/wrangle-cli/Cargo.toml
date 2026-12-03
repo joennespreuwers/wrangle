@@ -15,12 +15,15 @@ categories = ["command-line-utilities", "filesystem", "multimedia"]
 name = "wrangle"
 path = "src/main.rs"
 
+[[bin]]
+name = "wrangled"
+path = "src/bin/wrangled.rs"
+
 [dependencies]
+wrangle-api.workspace = true
+wrangled.workspace = true
 wrangle-core.workspace = true
-wrangle-hash.workspace = true
-wrangle-io.workspace = true
 wrangle-report.workspace = true
-anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

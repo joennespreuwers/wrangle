@@ -20,7 +20,7 @@ use crate::VerifyMode;
 use serde::Serialize;
 use wrangle_io::{same_physical, DeviceSet, PhysicalDevice};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct SafeToFormat {
     pub safe: bool,
     /// Copies needed (the job's `min_copies`).

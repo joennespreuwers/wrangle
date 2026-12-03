@@ -1,0 +1,36 @@
+name: API
+
+# The daemon API is frozen at 1.0.0 (docs/API.md): the committed schema and
+# Swift types must match the Rust types, every change must be additive
+# against api/frozen/, and the Swift types must decode what the daemon
+# actually sends (api/fixtures/).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Fails when api/wrangle-api.schema.json or API.swift is stale
+      # (run `cargo run -p wrangle-api-gen` and commit), or when the schema
+      # changed in a way that is not additive against a frozen version.
+      - run: cargo run -p wrangle-api-gen -- check
+
+  swift:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version
+      - run: swift build -Xswiftc -warnings-as-errors
+        working-directory: macos/WrangleAPI
+      - run: swift test
+        working-directory: macos/WrangleAPI

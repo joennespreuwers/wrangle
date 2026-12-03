@@ -5,15 +5,18 @@
 //! `--src`, test data (incompressible, from a fixed seed) is generated in
 //! the system temp folder. Everything the bench created is removed
 //! afterwards unless `--keep` is given. Nothing else is touched.
+//!
+//! The offload itself runs in the daemon like any other job (it shows in
+//! `wrangle status`), with no reports and one copy needed.
 
 use clap::Args;
 use serde::Serialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use wrangle_core::journal::Journal;
-use wrangle_core::{JobSpec, RunOptions, VerifyMode};
-use wrangle_hash::HashAlgo;
+use wrangle_api::client::Client;
+use wrangle_api::endpoint::absolute;
+use wrangle_api::{HashAlgo, JobState, OffloadRequest, PresetDest, VerifyMode};
 
 #[derive(Args)]
 pub struct BenchArgs {
@@ -57,8 +60,8 @@ struct BenchResult {
     /// plus the source in source+dest).
     verify_mb_s: f64,
     outcome: String,
-    cache_bypass: Vec<wrangle_io::CacheBypass>,
-    sync: Vec<Option<wrangle_io::SyncMethod>>,
+    cache_bypass: Vec<wrangle_api::CacheBypass>,
+    sync: Vec<Option<wrangle_api::SyncMethod>>,
 }
 
 /// Fills `path` with `len` incompressible bytes from a fixed seed.
@@ -82,10 +85,10 @@ fn generate(path: &Path, len: u64, seed: u64) -> std::io::Result<()> {
     f.sync_all()
 }
 
-pub fn bench(a: BenchArgs, json: bool) -> ExitCode {
+pub fn bench(c: &mut Client, a: BenchArgs, json: bool) -> ExitCode {
     let tag = format!(".wrangle-bench-{}", std::process::id());
     let mut created: Vec<PathBuf> = Vec::new();
-    let res = run_bench(&a, &tag, &mut created, json);
+    let res = run_bench(c, &a, &tag, &mut created, json);
     if !a.keep {
         for p in created.iter().rev() {
             let _ = std::fs::remove_dir_all(p);
@@ -133,15 +136,16 @@ pub fn bench(a: BenchArgs, json: bool) -> ExitCode {
 }
 
 fn run_bench(
+    c: &mut Client,
     a: &BenchArgs,
     tag: &str,
     created: &mut Vec<PathBuf>,
     json: bool,
 ) -> Result<BenchResult, String> {
     let source = match &a.src {
-        Some(s) => s.clone(),
+        Some(s) => absolute(s),
         None => {
-            let base = std::env::temp_dir().join(tag);
+            let base = absolute(&std::env::temp_dir().join(tag));
             std::fs::create_dir(&base).map_err(|e| format!("{}: {e}", base.display()))?;
             created.push(base.clone());
             let src = base.join("BENCH");
@@ -164,22 +168,36 @@ fn run_bench(
     };
     let mut dests = Vec::new();
     for d in &a.dest {
-        let p = d.join(tag);
+        let p = absolute(&d.join(tag));
         std::fs::create_dir(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         created.push(p.clone());
         dests.push(p);
     }
-    let mut spec = JobSpec::new(&source, dests);
-    spec.mode = a.mode;
-    spec.algos = a.hash.clone();
-    spec.min_copies = 1;
-    spec.chunk_size = a.chunk_mib.clamp(1, 256) << 20;
-    let mut journal = Journal::in_memory().map_err(|e| e.to_string())?;
+    let req = OffloadRequest {
+        source,
+        destinations: dests.into_iter().map(PresetDest::Path).collect(),
+        mode: Some(a.mode),
+        hash: Some(a.hash.clone()),
+        copies: Some(1),
+        reports: Some(Vec::new()),
+        chunk_mib: Some(a.chunk_mib.clamp(1, 256) as u32),
+        ..Default::default()
+    };
     if !json {
         eprintln!("running the offload …");
     }
-    let r = wrangle_core::start(&spec, &mut journal, &RunOptions::default(), &mut |_| {})
-        .map_err(|e| e.to_string())?;
+    let d = crate::follow::run_to_end(c, &req, json)?;
+    let r = match (d.state, d.report) {
+        (JobState::Finished, Some(r)) => r,
+        (_, _) => {
+            let why = d
+                .refusal
+                .map(|r| r.message)
+                .or(d.reason)
+                .unwrap_or_else(|| format!("job {} ended {:?}", d.job_id, d.state));
+            return Err(why);
+        }
+    };
     let bytes = r.total_bytes;
     let copy = r.timings.copy.as_secs_f64().max(1e-9);
     let verify = r.timings.verify.as_secs_f64();

@@ -1,0 +1,30 @@
+[package]
+name = "wrangle-api"
+description = "The daemon API of Wrangle, the verified camera-card offload tool: JSON-RPC types, JSON Schema and a client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+homepage.workspace = true
+keywords = ["dit", "offload", "json-rpc", "media"]
+
+[dependencies]
+wrangle-core.workspace = true
+wrangle-hash.workspace = true
+wrangle-io.workspace = true
+wrangle-report.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+interprocess = "2.4"
+crossbeam-channel.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+widestring = "1"
+
+[dev-dependencies]
+tempfile.workspace = true

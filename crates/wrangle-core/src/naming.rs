@@ -19,7 +19,7 @@
 //!   preflight.
 
 use chrono::NaiveDate;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -52,7 +52,7 @@ use std::path::{Path, PathBuf};
 /// pattern = "^A\\d{3}"
 /// camera = "A"
 /// ```
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Preset {
     pub name: Option<String>,
@@ -80,14 +80,16 @@ pub struct Preset {
 
 /// A preset destination: a path, or a drive named by volume label or UUID
 /// plus an optional folder on it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum PresetDest {
+    #[schemars(title = "path")]
     Path(PathBuf),
+    #[schemars(title = "volume")]
     Volume(VolumeDest),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VolumeDest {
     /// Volume label, e.g. `SHUTTLE_1`.
@@ -174,7 +176,7 @@ pub fn uses_dest_name(template: &str) -> bool {
     })
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CameraRule {
     /// Regex on the card label, e.g. `^A\d{3}`.
@@ -191,6 +193,14 @@ impl Preset {
 
     pub fn parse(text: &str) -> Result<Preset, String> {
         let p: Preset = toml::from_str(text).map_err(|e| e.to_string())?;
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// Checks the regexes and the folder template (a preset sent over the
+    /// API is not parsed from TOML).
+    pub fn validate(&self) -> Result<(), String> {
+        let p = self;
         for r in &p.camera_rules {
             regex::Regex::new(&r.pattern)
                 .map_err(|e| format!("camera rule {:?}: {e}", r.pattern))?;
@@ -201,7 +211,7 @@ impl Preset {
         if let Some(t) = &p.path {
             parse_template(t)?;
         }
-        Ok(p)
+        Ok(())
     }
 
     /// The camera for a card label, from the first matching rule.

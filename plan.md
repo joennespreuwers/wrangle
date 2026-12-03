@@ -140,6 +140,14 @@ wrangle/
 
 ### 2.2 Daemon API (the contract between core and UIs)
 
+> **Frozen at 1.0.0 (Phase 1b, Wrangle 0.2.0).** The reference is now [`docs/API.md`](docs/API.md) and `api/wrangle-api.schema.json`. This section records the design. Differences from the original sketch below:
+> - The socket lives in `<data dir>/run/` (and in `$XDG_RUNTIME_DIR/wrangle/` on Linux).
+> - The Windows pipe name includes the user and a hash of the data folder.
+> - The schema is generated from the Rust types (`wrangle-api`), and CI fails on drift.
+> - `report.open` is left to the clients: `job.get` returns the report paths.
+> - `settings.get/set` and the `notification` event come later, as additive changes.
+> - Per-destination speed in `job.progress` comes later too.
+
 - **Transport:** JSON-RPC 2.0, newline-delimited, over `~/Library/Application Support/Wrangle/wrangled.sock` (macOS), `$XDG_RUNTIME_DIR/wrangled.sock` (Linux), `\\.\pipe\wrangled` (Windows). Socket permissions are user-only.
 - **Versioned:** `api.version` handshake. The API is **frozen at the end of Phase 1** and changed only additively afterwards.
 - **Methods (requests):** `job.plan` (scan + preflight, returns the plan and warnings without writing), `job.start`, `job.pause`, `job.resume`, `job.cancel`, `job.list`, `job.get`, `card.list`, `card.status`, `volume.list`, `preset.list/get/save/delete`, `verify.start` (re-verify a drive against its MHL), `catalog.search`, `report.open`, `settings.get/set`.

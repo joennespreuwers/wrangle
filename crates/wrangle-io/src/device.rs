@@ -22,7 +22,18 @@ use std::io;
 use std::path::Path;
 
 /// One physical device a path lives on.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PhysicalDevice {
     /// A local disk (whole disk, never a partition or volume).
@@ -47,7 +58,9 @@ pub enum PhysicalDevice {
 }
 
 /// The set of physical devices a path lives on.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(transparent)]
 pub struct DeviceSet(BTreeSet<PhysicalDevice>);
 
@@ -104,7 +117,9 @@ impl<'a> IntoIterator for &'a DeviceSet {
 }
 
 /// Filesystem of the volume a path lives on.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum FsType {
     Apfs,
@@ -153,7 +168,7 @@ pub fn filesystem_type(path: &Path) -> io::Result<FsType> {
 /// A mounted volume and the names a preset can use for it (plan §4, §5.4:
 /// destinations by volume label or UUID, never by drive letter or mount
 /// point).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Volume {
     pub mount: std::path::PathBuf,
     pub label: Option<String>,

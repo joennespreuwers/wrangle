@@ -27,7 +27,7 @@ pub use safe::SafeToFormat;
 pub use scan::{ScanEntry, DEFAULT_IGNORE};
 pub use verify_folder::{verify_folder, FolderVerifyReport};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -36,7 +36,7 @@ use wrangle_hash::{Digest, HashAlgo};
 use wrangle_io::{CacheBypass, SyncMethod};
 
 /// Verification mode (plan §3.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum VerifyMode {
     /// Uncached readback of every destination file.
@@ -71,7 +71,9 @@ impl std::str::FromStr for VerifyMode {
 
 /// What to do when `<dest>/<subfolder>/<card>` already exists (plan §5.1).
 /// Wrangle never overwrites a file, whatever the policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExistingFolder {
     /// Copy into it. Files already there with the same name are not written
@@ -182,6 +184,9 @@ pub struct RunOptions {
     pub control: JobControl,
     /// First retry delay for source read errors; doubles each retry.
     pub retry_backoff: Duration,
+    /// Id for a new job ([`start`]). `None`: a fresh one is generated. The
+    /// daemon sets it so clients know the id before scan and preflight.
+    pub job_id: Option<String>,
 }
 
 impl Default for RunOptions {
@@ -190,6 +195,7 @@ impl Default for RunOptions {
             io: Arc::new(io::RealIo),
             control: JobControl::new(),
             retry_backoff: Duration::from_millis(500),
+            job_id: None,
         }
     }
 }
@@ -238,7 +244,7 @@ pub enum JobError {
     CannotResume(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
     Scan,
@@ -249,7 +255,7 @@ pub enum Stage {
 }
 
 /// Progress and results, in order. Throttled where it matters.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     Job {
@@ -295,7 +301,7 @@ pub enum Event {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "status", content = "reason", rename_all = "snake_case")]
 pub enum DestStatus {
     /// Not written yet (job stopped, destination unavailable, or source failed).
@@ -307,7 +313,7 @@ pub enum DestStatus {
     Failed(String),
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DestFile {
     pub status: DestStatus,
     pub hash: Option<Digest>,
@@ -316,7 +322,7 @@ pub struct DestFile {
     pub already_present: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FileResult {
     /// Path relative to the source root (lossy UTF-8 for display).
     pub path: String,
@@ -333,7 +339,7 @@ pub struct FileResult {
     pub destinations: Vec<DestFile>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DestinationState {
     Active,
@@ -341,7 +347,7 @@ pub enum DestinationState {
     Full,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DestinationResult {
     /// Where the source was copied to: `<dest>/<source name>`.
     pub root: PathBuf,
@@ -358,7 +364,7 @@ pub struct DestinationResult {
     pub failed_files: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// Every file verified on every destination (and on the source, in
@@ -388,26 +394,34 @@ impl Outcome {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Timings {
+    /// Seconds.
     #[serde(with = "secs")]
+    #[schemars(with = "f64")]
     pub copy: Duration,
+    /// Seconds.
     #[serde(with = "secs")]
+    #[schemars(with = "f64")]
     pub verify: Duration,
 }
 
 mod secs {
-    use serde::Serializer;
+    use serde::{Deserialize, Deserializer, Serializer};
     use std::time::Duration;
     pub fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_f64(d.as_secs_f64())
     }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        let v = f64::deserialize(d)?;
+        Ok(Duration::try_from_secs_f64(v.max(0.0)).unwrap_or_default())
+    }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct JobReport {
     pub job_id: String,
-    pub wrangle_version: &'static str,
+    pub wrangle_version: String,
     pub source: PathBuf,
     pub mode: VerifyMode,
     pub algos: Vec<HashAlgo>,

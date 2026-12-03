@@ -263,7 +263,7 @@ fn prepare(
 
 /// What a job would do, without writing anything: scan, preflight (with
 /// every refusal and warning), the final destination folders and hashes.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Preview {
     pub source: PathBuf,
     /// `<destination>/<subfolder>/<card>` per destination.
@@ -310,7 +310,7 @@ pub fn start(
     let n_dest = plan.roots.len();
     let data = JobData {
         job: JobRow {
-            id: journal::new_job_id(),
+            id: opts.job_id.clone().unwrap_or_else(journal::new_job_id),
             created: SystemTime::now(),
             source: std::fs::canonicalize(&spec.source).unwrap_or_else(|_| spec.source.clone()),
             mode: spec.mode,
@@ -421,7 +421,7 @@ pub fn start(
     }
 
     drive(&mut ctx, &scan)?;
-    Ok(report(&ctx, &scan, plan.warnings))
+    finish(ctx, &scan, plan.warnings)
 }
 
 /// Resumes a paused, interrupted or partial job from its journal.
@@ -508,7 +508,7 @@ pub fn resume(
     }
 
     drive(&mut ctx, &scan)?;
-    Ok(report(&ctx, &scan, Vec::new()))
+    finish(ctx, &scan, Vec::new())
 }
 
 /// Stores which physical devices a destination is on, for the catalogue.
@@ -702,6 +702,14 @@ fn write_mhls(ctx: &mut Ctx) -> Result<(), JobError> {
     Ok(())
 }
 
+/// Builds the report of this run and stores it in the journal, so clients
+/// can fetch it later (`job.get`) without re-running anything.
+fn finish(ctx: Ctx, scan: &Scan, warnings: Vec<Warning>) -> Result<JobReport, JobError> {
+    let r = report(&ctx, scan, warnings);
+    ctx.journal.save_report(&r)?;
+    Ok(r)
+}
+
 fn report(ctx: &Ctx, scan: &Scan, mut warnings: Vec<Warning>) -> JobReport {
     warnings.extend(ctx.warnings.iter().cloned());
     let data = &ctx.data;
@@ -808,7 +816,7 @@ fn report(ctx: &Ctx, scan: &Scan, mut warnings: Vec<Warning>) -> JobReport {
     let lossy = |p: &PathBuf| p.to_string_lossy().into_owned();
     JobReport {
         job_id: data.job.id.clone(),
-        wrangle_version: env!("CARGO_PKG_VERSION"),
+        wrangle_version: env!("CARGO_PKG_VERSION").to_string(),
         source: data.job.source.clone(),
         mode,
         algos: data.job.algos.clone(),

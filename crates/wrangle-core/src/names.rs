@@ -21,7 +21,19 @@ use std::path::{Component, Path, PathBuf};
 use unicode_normalization::{is_nfc, is_nfd, UnicodeNormalization};
 
 /// The kind of file system a destination uses, as far as naming rules go.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum FsFamily {
     Ntfs,

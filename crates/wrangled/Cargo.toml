@@ -1,0 +1,39 @@
+[package]
+name = "wrangled"
+description = "The daemon of Wrangle, the verified camera-card offload tool: runs offloads and serves the JSON-RPC API to the CLI and the app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+homepage.workspace = true
+keywords = ["dit", "offload", "daemon", "media", "verification"]
+
+[dependencies]
+wrangle-api.workspace = true
+wrangle-core.workspace = true
+wrangle-hash.workspace = true
+wrangle-io.workspace = true
+wrangle-report.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+interprocess = "2.4"
+toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+ctrlc = { version = "3", features = ["termination"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Power",
+] }
+widestring = "1"
+
+[dev-dependencies]
+tempfile.workspace = true
+wrangle-core.workspace = true

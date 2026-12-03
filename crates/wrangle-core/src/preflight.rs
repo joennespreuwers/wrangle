@@ -59,7 +59,31 @@ pub enum PreflightError {
     },
 }
 
-#[derive(Debug, Clone, Serialize)]
+impl PreflightError {
+    /// Stable machine-readable name (API, `--json`).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PreflightError::Scan(_) => "scan",
+            PreflightError::NoDestinations => "no_destinations",
+            PreflightError::SourceHasNoName(_) => "source_has_no_name",
+            PreflightError::DestinationMissing(_) => "destination_missing",
+            PreflightError::DuplicateDestination(_) => "duplicate_destination",
+            PreflightError::Nested { .. } => "nested",
+            PreflightError::TargetExists(_) => "target_exists",
+            PreflightError::NotWritable { .. } => "not_writable",
+            PreflightError::NoSpace { .. } => "no_space",
+            PreflightError::IllegalNames { .. } => "illegal_names",
+            PreflightError::NameCollisions { .. } => "name_collisions",
+            PreflightError::TooLarge { .. } => "too_large",
+            PreflightError::MergeConflict { .. } => "merge_conflict",
+            PreflightError::BadSubfolder(_) => "bad_subfolder",
+            PreflightError::SourceHistory(_) => "source_history",
+            PreflightError::Io { .. } => "io",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Warning {
     /// Destinations on one physical device (same volume, same APFS

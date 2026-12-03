@@ -1,15 +1,19 @@
 //! `wrangle find`: catalogue search across every job ever run.
 
 use std::process::ExitCode;
-use wrangle_core::journal::Journal;
+use wrangle_api::client::Client;
+use wrangle_api::{method, CatalogueHit, SearchParams};
 
-pub fn find(journal: &Journal, query: &str, limit: usize, json: bool) -> ExitCode {
-    let hits = match journal.find(query, limit.max(1)) {
+pub fn find(c: &mut Client, query: &str, limit: usize, json: bool) -> ExitCode {
+    let hits: Vec<CatalogueHit> = match c.call(
+        method::CATALOG_SEARCH,
+        &SearchParams {
+            query: query.to_string(),
+            limit: Some(limit.max(1) as u32),
+        },
+    ) {
         Ok(h) => h,
-        Err(e) => {
-            eprintln!("cannot search the catalogue: {e}");
-            return ExitCode::from(1);
-        }
+        Err(e) => return crate::conn::fail(&format!("cannot search the catalogue: {e}"), json),
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&hits).expect("json"));

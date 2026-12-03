@@ -22,7 +22,9 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 /// How a read avoided the OS page cache. Recorded in reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheBypass {
     /// macOS `F_NOCACHE`, after evicting already-cached pages with
@@ -38,7 +40,9 @@ pub enum CacheBypass {
 }
 
 /// How a file's data was flushed to stable storage. Recorded in reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncMethod {
     /// macOS `F_FULLFSYNC`: also flushes the drive's own write cache.

@@ -12,6 +12,7 @@ homepage.workspace = true
 
 crossbeam-channel.workspace = true
 serde.workspace = true
+schemars.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

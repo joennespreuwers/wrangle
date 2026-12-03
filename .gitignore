@@ -1,2 +1,5 @@
 /target
 .DS_Store
+/macos/WrangleAPI/.build
+/macos/WrangleAPI/.swiftpm
+/macos/WrangleAPI/Package.resolved

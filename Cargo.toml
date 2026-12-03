@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.83"
 repository = "https://github.com/joennespreuwers/wrangle"
@@ -11,11 +11,13 @@ license = "MPL-2.0"
 homepage = "https://github.com/joennespreuwers/wrangle"
 
 [workspace.dependencies]
-wrangle-io = { path = "crates/wrangle-io", version = "0.1.1" }
-wrangle-hash = { path = "crates/wrangle-hash", version = "0.1.1" }
-wrangle-core = { path = "crates/wrangle-core", version = "0.1.1" }
-wrangle-mhl = { path = "crates/wrangle-mhl", version = "0.1.1" }
-wrangle-report = { path = "crates/wrangle-report", version = "0.1.1" }
+wrangle-io = { path = "crates/wrangle-io", version = "0.2.0" }
+wrangle-hash = { path = "crates/wrangle-hash", version = "0.2.0" }
+wrangle-core = { path = "crates/wrangle-core", version = "0.2.0" }
+wrangle-mhl = { path = "crates/wrangle-mhl", version = "0.2.0" }
+wrangle-report = { path = "crates/wrangle-report", version = "0.2.0" }
+wrangle-api = { path = "crates/wrangle-api", version = "0.2.0" }
+wrangled = { path = "crates/wrangled", version = "0.2.0" }
 anyhow = "1"
 thiserror = "1"
 libc = "0.2"
@@ -24,6 +26,7 @@ xxhash-rust = { version = "0.8", features = ["xxh64"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+schemars = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
 
 [profile.release]

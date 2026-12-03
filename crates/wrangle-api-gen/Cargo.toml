@@ -1,0 +1,18 @@
+[package]
+name = "wrangle-api-gen"
+description = "Generates and checks Wrangle's API schema and Swift types (development tool)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "wrangle-api-gen"
+path = "src/main.rs"
+
+[dependencies]
+wrangle-api.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
