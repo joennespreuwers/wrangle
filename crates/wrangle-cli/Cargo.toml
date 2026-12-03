@@ -7,6 +7,9 @@ rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
 homepage.workspace = true
+readme = "../../README.md"
+keywords = ["dit", "offload", "checksum", "media", "verification"]
+categories = ["command-line-utilities", "filesystem", "multimedia"]
 
 [[bin]]
 name = "wrangle"
