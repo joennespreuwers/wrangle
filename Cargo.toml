@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.83"
 repository = "https://github.com/joennespreuwers/wrangle"
@@ -11,11 +11,11 @@ license = "MPL-2.0"
 homepage = "https://github.com/joennespreuwers/wrangle"
 
 [workspace.dependencies]
-wrangle-io = { path = "crates/wrangle-io", version = "0.1.0" }
-wrangle-hash = { path = "crates/wrangle-hash", version = "0.1.0" }
-wrangle-core = { path = "crates/wrangle-core", version = "0.1.0" }
-wrangle-mhl = { path = "crates/wrangle-mhl", version = "0.1.0" }
-wrangle-report = { path = "crates/wrangle-report", version = "0.1.0" }
+wrangle-io = { path = "crates/wrangle-io", version = "0.1.1" }
+wrangle-hash = { path = "crates/wrangle-hash", version = "0.1.1" }
+wrangle-core = { path = "crates/wrangle-core", version = "0.1.1" }
+wrangle-mhl = { path = "crates/wrangle-mhl", version = "0.1.1" }
+wrangle-report = { path = "crates/wrangle-report", version = "0.1.1" }
 anyhow = "1"
 thiserror = "1"
 libc = "0.2"
