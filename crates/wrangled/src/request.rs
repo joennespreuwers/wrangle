@@ -210,9 +210,19 @@ pub fn resolve(
 mod tests {
     use super::*;
 
+    /// An absolute path on this OS: `/Volumes/X`, or `C:/Volumes/X` on
+    /// Windows (where a path without a drive is not absolute).
+    fn abs(p: &str) -> String {
+        if cfg!(windows) && p.starts_with('/') {
+            format!("C:{p}")
+        } else {
+            p.to_string()
+        }
+    }
+
     fn vol(mount: &str, label: &str, uuid: &str) -> wrangle_io::Volume {
         wrangle_io::Volume {
-            mount: mount.into(),
+            mount: abs(mount).into(),
             label: Some(label.into()),
             uuid: Some(uuid.into()),
             fs: wrangle_io::FsType::Exfat,
@@ -228,12 +238,13 @@ mod tests {
 
     fn req(source: &str) -> OffloadRequest {
         OffloadRequest {
-            source: source.into(),
+            source: abs(source).into(),
             ..Default::default()
         }
     }
 
     fn preset(dir: &Path, text: &str) -> PresetRef {
+        let text = text.replace("@RAID@", &abs("/Volumes/RAID"));
         std::fs::write(dir.join("p.toml"), text).unwrap();
         PresetRef::Name("p".into())
     }
@@ -258,8 +269,8 @@ mod tests {
         assert_eq!(
             b.spec.destinations,
             vec![
-                PathBuf::from("/Volumes/SHUTTLE_1"),
-                PathBuf::from("/Volumes/RAID_01/Offloads")
+                PathBuf::from(abs("/Volumes/SHUTTLE_1")),
+                PathBuf::from(abs("/Volumes/RAID_01/Offloads"))
             ]
         );
         assert_eq!(
@@ -295,7 +306,7 @@ mod tests {
     #[test]
     fn plain_paths_need_no_volume_lookup() {
         let mut r = req("/Volumes/A001");
-        r.destinations = vec![PresetDest::Path("/tmp/a".into())];
+        r.destinations = vec![PresetDest::Path(abs("/tmp/a").into())];
         r.existing = Some(ExistingFolder::Fail);
         let b = resolve(&r, Path::new("/nonexistent"), &|| {
             panic!("volumes not needed")
@@ -314,7 +325,7 @@ mod tests {
             r#"
             name = "Feature"
             path = "{production}/{date:%Y%m%d}_Day{shootday:02}/{camera}"
-            destinations = ["/Volumes/RAID"]
+            destinations = ["@RAID@"]
             hash = ["md5"]
             reports = ["csv"]
             [tokens]
@@ -325,15 +336,15 @@ mod tests {
             camera = "A"
             "#,
         ));
-        r.destinations = vec![PresetDest::Path("/Volumes/SHUTTLE".into())];
+        r.destinations = vec![PresetDest::Path(abs("/Volumes/SHUTTLE").into())];
         r.tokens.insert("shootday".into(), "3".into());
         r.date = Some("2026-12-03".into());
         let b = resolve(&r, dir.path(), &fake_volumes).unwrap();
         assert_eq!(
             b.spec.destinations,
             vec![
-                PathBuf::from("/Volumes/RAID"),
-                PathBuf::from("/Volumes/SHUTTLE")
+                PathBuf::from(abs("/Volumes/RAID")),
+                PathBuf::from(abs("/Volumes/SHUTTLE"))
             ]
         );
         assert_eq!(b.spec.subfolder, PathBuf::from("Night/20261203_Day03/A"));
@@ -351,7 +362,7 @@ mod tests {
             ..Default::default()
         };
         r.preset = Some(PresetRef::Inline(p));
-        r.destinations = vec![PresetDest::Path("/tmp".into())];
+        r.destinations = vec![PresetDest::Path(abs("/tmp").into())];
         assert!(resolve(&r, Path::new("/x"), &fake_volumes)
             .unwrap_err()
             .contains("card_pattern"));
@@ -360,7 +371,7 @@ mod tests {
     #[test]
     fn missing_token_and_relative_paths_are_errors() {
         let mut r = req("/Volumes/A003");
-        r.destinations = vec![PresetDest::Path("/tmp".into())];
+        r.destinations = vec![PresetDest::Path(abs("/tmp").into())];
         r.path = Some("{production}".into());
         assert!(resolve(&r, Path::new("/x"), &fake_volumes)
             .unwrap_err()
@@ -374,7 +385,7 @@ mod tests {
     #[test]
     fn empty_report_list_disables_reports() {
         let mut r = req("/Volumes/A003");
-        r.destinations = vec![PresetDest::Path("/tmp".into())];
+        r.destinations = vec![PresetDest::Path(abs("/tmp").into())];
         r.reports = Some(Vec::new());
         assert!(resolve(&r, Path::new("/x"), &fake_volumes)
             .unwrap()

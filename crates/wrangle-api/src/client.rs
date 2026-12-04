@@ -318,6 +318,12 @@ pub fn start_daemon(ep: &Endpoint, exe: &Path) -> Result<(), ClientError> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
+    // Windows starts children with every inheritable handle of this process,
+    // including our own stdout/stderr. A daemon holding those would keep a
+    // pipe reading this command's output (`wrangle … | tee`, a test harness)
+    // open until the daemon exits.
+    #[cfg(windows)]
+    let _guard = NoInheritStdio::new();
     cmd.spawn().map_err(|e| {
         ClientError::NotRunning(io::Error::new(
             e.kind(),
@@ -325,4 +331,52 @@ pub fn start_daemon(ep: &Endpoint, exe: &Path) -> Result<(), ClientError> {
         ))
     })?;
     Ok(())
+}
+
+/// Clears the inherit flag of this process's standard handles, and restores
+/// it when dropped.
+#[cfg(windows)]
+struct NoInheritStdio(Vec<(windows_sys::Win32::Foundation::HANDLE, u32)>);
+
+#[cfg(windows)]
+impl NoInheritStdio {
+    fn new() -> NoInheritStdio {
+        use windows_sys::Win32::Foundation::{
+            GetHandleInformation, SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let mut saved = Vec::new();
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: plain Win32 calls on this process's own std handles.
+            unsafe {
+                let h = GetStdHandle(which);
+                if h.is_null() || h == INVALID_HANDLE_VALUE {
+                    continue;
+                }
+                let mut flags = 0u32;
+                if GetHandleInformation(h, &mut flags) == 0 || flags & HANDLE_FLAG_INHERIT == 0 {
+                    continue;
+                }
+                if SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) != 0 {
+                    saved.push((h, flags & HANDLE_FLAG_INHERIT));
+                }
+            }
+        }
+        NoInheritStdio(saved)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NoInheritStdio {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+        for &(h, f) in &self.0 {
+            // SAFETY: as above.
+            unsafe {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, f);
+            }
+        }
+    }
 }

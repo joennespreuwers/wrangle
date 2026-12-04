@@ -61,10 +61,13 @@ jobs:
           W="$PWD/target/debug/wrangle"
           T="$RUNNER_TEMP/e2e"
           rm -rf "$T"; mkdir -p "$T/A001/CLIPS" "$T/D1" "$T/D2"
+          # A private data folder (journal, reports) and daemon for this run.
+          export WRANGLE_HOME="$T/home"
+          trap '"$W" daemon stop --force || true' EXIT
           for i in 1 2 3; do head -c $((200000 * i)) /dev/urandom > "$T/A001/CLIPS/C00$i.MOV"; done
           # The card arrives with an MD5 history; wrangle must check it and continue it.
           ascmhl create -h md5 "$T/A001"
-          "$W" --journal "$T/j.db" offload "$T/A001" -d "$T/D1" -d "$T/D2" --legacy-mhl --copies 1
+          "$W" offload "$T/A001" -d "$T/D1" -d "$T/D2" --legacy-mhl --copies 1
           for d in D1 D2; do
             ascmhl-debug verify "$T/$d/A001"
             "$W" verify "$T/$d/A001"
@@ -78,9 +81,9 @@ jobs:
           # new one copied, and the continued history must pass ascmhl.
           mkdir -p "$T/B001/CLIPS" "$T/D4"
           head -c 300000 /dev/urandom > "$T/B001/CLIPS/B001C001.MOV"
-          "$W" --journal "$T/j.db" offload "$T/B001" -d "$T/D4" --copies 1
+          "$W" offload "$T/B001" -d "$T/D4" --copies 1
           head -c 200000 /dev/urandom > "$T/B001/CLIPS/B001C002.MOV"
-          "$W" --journal "$T/j.db" offload "$T/B001" -d "$T/D4" --copies 1
+          "$W" offload "$T/B001" -d "$T/D4" --copies 1
           ls "$T/D4/B001/ascmhl"
           ascmhl-debug verify "$T/D4/B001"
           ascmhl create "$T/D4/B001" -h xxh64
@@ -88,5 +91,5 @@ jobs:
           # A card that no longer matches its own history must fail (exit 3).
           rm -rf "$T/D3"; mkdir -p "$T/D3"
           printf 'X' | dd of="$T/A001/CLIPS/C002.MOV" bs=1 seek=100 conv=notrunc 2>/dev/null
-          set +e; "$W" --journal "$T/j.db" offload "$T/A001" -d "$T/D3" --copies 1; rc=$?; set -e
+          set +e; "$W" offload "$T/A001" -d "$T/D3" --copies 1; rc=$?; set -e
           test "$rc" = 3 || { echo "expected exit 3, got $rc"; exit 1; }

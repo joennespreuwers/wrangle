@@ -244,6 +244,7 @@ fn dry_run(c: &mut Client, req: &OffloadRequest, json: bool) -> ExitCode {
 mod tests {
     use super::*;
     use clap::Parser;
+    use std::path::Path;
 
     #[derive(Parser)]
     struct T {
@@ -274,7 +275,7 @@ mod tests {
         assert!(r.source.is_absolute() && r.source.ends_with("A003"));
         assert_eq!(
             r.destinations,
-            vec![PresetDest::Path("/Volumes/SHUTTLE".into())]
+            vec![PresetDest::Path(absolute(Path::new("/Volumes/SHUTTLE")))]
         );
         assert!(
             matches!(r.preset, Some(PresetRef::Inline(ref p)) if p.name.as_deref() == Some("Feature"))
