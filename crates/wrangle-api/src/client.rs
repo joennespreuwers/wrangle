@@ -300,13 +300,22 @@ pub fn start_daemon(ep: &Endpoint, exe: &Path) -> Result<(), ClientError> {
     {
         use std::os::unix::process::CommandExt;
         // A session of its own: closing the terminal or pressing Ctrl-C in
-        // it never reaches the daemon.
+        // it never reaches the daemon. Then fork once more and let the
+        // middle process exit, so the daemon is reparented to init/launchd
+        // at once: some terminals (IDE panels) kill a closed tab's whole
+        // process tree, sessions included, by following parent links.
+        // The spawn still reports an exec failure: the grandchild holds the
+        // error pipe until it execs.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
-                Ok(())
+                match libc::fork() {
+                    -1 => Err(io::Error::last_os_error()),
+                    0 => Ok(()),
+                    _ => libc::_exit(0),
+                }
             });
         }
     }
@@ -324,12 +333,17 @@ pub fn start_daemon(ep: &Endpoint, exe: &Path) -> Result<(), ClientError> {
     // open until the daemon exits.
     #[cfg(windows)]
     let _guard = NoInheritStdio::new();
-    cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         ClientError::NotRunning(io::Error::new(
             e.kind(),
             format!("cannot start {}: {e}", exe.display()),
         ))
     })?;
+    // On Unix this is the middle process, which has already exited: reap it.
+    #[cfg(unix)]
+    let _ = child.wait();
+    #[cfg(not(unix))]
+    let _ = &mut child;
     Ok(())
 }
 
