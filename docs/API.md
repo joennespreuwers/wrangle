@@ -38,7 +38,7 @@ have yet fails with `METHOD_NOT_FOUND` (-32601).
 | Version | Wrangle | Added |
 |---|---|---|
 | 1.0.0 | 0.2.0 | The first frozen version. |
-| 1.1.0 | 0.3.0 | `verify.cancel` and the verify state `cancelled`; `card_name` in `OffloadRequest` and `JobReport`; the `slow_drive` warning; the refusal `bad_card_name`. |
+| 1.1.0 | 0.3.0 | `verify.cancel` and the verify state `cancelled`; `card_name` in `OffloadRequest` and `JobReport`; the `slow_drive` warning; the refusal `bad_card_name`; the device kind `virtual_disk`. |
 
 ## Connecting
 

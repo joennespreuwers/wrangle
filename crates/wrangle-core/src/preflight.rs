@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use wrangle_io::{same_physical, DeviceSet, FsType};
+use wrangle_io::{same_physical, DeviceSet, FsType, PhysicalDevice};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PreflightError {
@@ -368,9 +368,16 @@ pub(crate) fn preflight(
         match io.devices(p) {
             Ok(set) => {
                 if set.has_unknown() {
+                    let hint = set.iter().find_map(|d| match d {
+                        PhysicalDevice::VirtualDisk { hint } => Some(hint),
+                        _ => None,
+                    });
                     warnings.push(Warning::UnknownDevice {
                         path: p.to_path_buf(),
-                        reason: "the drive did not report an identity".into(),
+                        reason: match hint {
+                            Some(h) => format!("a virtual disk, not a drive of its own: {h}"),
+                            None => "the drive did not report an identity".into(),
+                        },
                     });
                 }
                 Some(set)
@@ -509,8 +516,8 @@ impl std::fmt::Display for Warning {
                 destination.display()
             ),
             Warning::UnknownDevice { path, reason } => format!(
-            "cannot identify the physical drive of {} ({reason}); it counts as the same drive as \
-             any other unknown one",
+            "cannot identify the physical drive of {} ({reason}): it may not count as a separate copy \
+             for SAFE TO FORMAT",
             path.display()
         ),
             Warning::SymlinksSkipped { count } => {

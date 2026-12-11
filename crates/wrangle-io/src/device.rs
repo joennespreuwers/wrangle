@@ -12,9 +12,11 @@
 //! [`PhysicalDevice::Unknown`], and two sets that both contain `Unknown`
 //! count as the same device.
 //!
-//! Disk images (`hdiutil`, Linux loop devices, mounted VHDs) show up as their
-//! own device; this module does not follow them to the disk that holds the
-//! image file.
+//! A mounted disk image (`hdiutil`, `diskutil image`, Linux loop devices)
+//! resolves to the device that holds the image file, through any nesting. An
+//! image that can't be followed (a VHD on Windows, a deleted or hidden image
+//! file) is a [`PhysicalDevice::VirtualDisk`]: it counts as the same device
+//! as every other one, because it can be on any of them.
 
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -55,6 +57,38 @@ pub enum PhysicalDevice {
     /// Identity could not be established. Conservative: same as any other
     /// `Unknown`.
     Unknown { hint: String },
+    /// Storage that isn't a drive of its own: a disk image whose own drive
+    /// could not be found (it can be on any of the others), or memory.
+    /// Never a separate copy. Since API 1.1.
+    VirtualDisk { hint: String },
+}
+
+impl PhysicalDevice {
+    /// Is this a particular, known device?
+    pub fn is_identified(&self) -> bool {
+        matches!(
+            self,
+            PhysicalDevice::Disk { .. } | PhysicalDevice::Network { .. }
+        )
+    }
+}
+
+/// How many images inside images are followed.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MAX_NESTED_IMAGES: u32 = 8;
+
+/// The devices behind a mounted disk image: those of its image file.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn image_devices(file: Option<&Path>, nested: u32) -> DeviceSet {
+    let hint = match file {
+        Some(f) if nested < MAX_NESTED_IMAGES => match imp::devices_at(f, nested + 1) {
+            Ok(set) => return set,
+            Err(e) => format!("disk image {}: {e}", f.display()),
+        },
+        Some(f) => format!("disk image {}: nested too deep", f.display()),
+        None => "disk image without an image file".into(),
+    };
+    DeviceSet::virtual_disk(hint)
 }
 
 /// The set of physical devices a path lives on.
@@ -85,19 +119,25 @@ impl DeviceSet {
         self.0.is_empty()
     }
 
-    /// True if any member is [`PhysicalDevice::Unknown`], or the set is empty
-    /// (an empty set proves nothing, so it is treated as unknown).
+    /// True if any member is [`PhysicalDevice::Unknown`] or
+    /// [`PhysicalDevice::VirtualDisk`], or the set is empty (an empty set
+    /// proves nothing, so it is treated as unknown).
     pub fn has_unknown(&self) -> bool {
-        self.0.is_empty()
-            || self
-                .0
-                .iter()
-                .any(|d| matches!(d, PhysicalDevice::Unknown { .. }))
+        self.0.is_empty() || self.0.iter().any(|d| !d.is_identified())
     }
 
     fn unknown(hint: impl Into<String>) -> Self {
         let mut s = Self::new();
         s.insert(PhysicalDevice::Unknown { hint: hint.into() });
+        s
+    }
+}
+
+impl DeviceSet {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn virtual_disk(hint: impl Into<String>) -> Self {
+        let mut s = Self::new();
+        s.insert(PhysicalDevice::VirtualDisk { hint: hint.into() });
         s
     }
 }
@@ -162,9 +202,6 @@ pub fn filesystem_type(path: &Path) -> io::Result<FsType> {
     imp::filesystem_type(path)
 }
 
-/// True if `a` and `b` share a physical device, or if both contain
-/// [`PhysicalDevice::Unknown`] (unknown identity is never proof of a
-/// distinct device). Two network shares on the same server overlap.
 /// A mounted volume and the names a preset can use for it (plan §4, §5.4:
 /// destinations by volume label or UUID, never by drive letter or mount
 /// point).
@@ -226,6 +263,10 @@ pub fn find_volume<'a>(
     }
 }
 
+/// True if `a` and `b` share a physical device, or if both contain
+/// [`PhysicalDevice::Unknown`] (unknown identity is never proof of a
+/// distinct device). Two network shares on the same server overlap. A
+/// [`PhysicalDevice::VirtualDisk`] overlaps with everything.
 pub fn same_physical(a: &DeviceSet, b: &DeviceSet) -> bool {
     if a.has_unknown() && b.has_unknown() {
         return true;
@@ -250,6 +291,7 @@ fn overlaps(x: &PhysicalDevice, y: &PhysicalDevice) -> bool {
         ) => ia == ib || (!na.is_empty() && na == nb),
         (Network { server: sa, .. }, Network { server: sb, .. }) => sa.eq_ignore_ascii_case(sb),
         (Unknown { .. }, Unknown { .. }) => true,
+        (VirtualDisk { .. }, _) | (_, VirtualDisk { .. }) => true,
         _ => false,
     }
 }
@@ -303,6 +345,27 @@ fn strip_port(host: &str) -> &str {
         }
         _ => host,
     }
+}
+
+/// The path in a `file://` URL, percent-decoded.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn file_url_path(url: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let rest = url.strip_prefix("file://")?;
+    let raw = &rest.as_bytes()[rest.find('/')?..];
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            let hex = std::str::from_utf8(raw.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    Some(std::ffi::OsString::from_vec(out).into())
 }
 
 // ---------------------------------------------------------------------------
@@ -437,6 +500,9 @@ mod imp {
         fn CFGetTypeID(cf: CFTypeRef) -> usize;
         fn CFStringGetTypeID() -> usize;
         fn CFBooleanGetTypeID() -> usize;
+        fn CFDataGetTypeID() -> usize;
+        fn CFDataGetBytePtr(d: CFTypeRef) -> *const u8;
+        fn CFDataGetLength(d: CFTypeRef) -> CFIndex;
         fn CFDictionaryGetTypeID() -> usize;
         fn CFBooleanGetValue(b: CFTypeRef) -> u8;
         fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
@@ -515,6 +581,24 @@ mod imp {
             }
             Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
         }
+    }
+
+    /// Reads a borrowed CFData holding a path (NUL-terminated or not).
+    fn cf_path(v: CFTypeRef) -> Option<PathBuf> {
+        // SAFETY: v is a valid CF object or null (checked); the bytes live
+        // as long as v.
+        let bytes = unsafe {
+            if v.is_null() || CFGetTypeID(v) != CFDataGetTypeID() {
+                return None;
+            }
+            let (p, n) = (CFDataGetBytePtr(v), CFDataGetLength(v));
+            if p.is_null() || n <= 0 {
+                return None;
+            }
+            std::slice::from_raw_parts(p, n as usize)
+        };
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end])))
     }
 
     fn cf_bool(v: CFTypeRef) -> Option<bool> {
@@ -658,6 +742,31 @@ mod imp {
         }
     }
 
+    /// `None`: `whole` is a real disk. Otherwise it is a disk image, with
+    /// its image file (a bundle is a folder) if there is one; a RAM disk has
+    /// none. The two disk image drivers of macOS report it differently.
+    fn image_file(whole: &Obj) -> Option<Option<PathBuf>> {
+        let url = cf_string(search_up(whole, c"DiskImageURL").0);
+        let path = cf_path(search_up(whole, c"image-path").0);
+        let protocol = search_up(whole, c"Protocol Characteristics");
+        let get = |k| cf_string(dict_get(protocol.0, k));
+        // "Virtual Interface" alone can also be a virtual machine's disk.
+        let is_virtual = get(c"Physical Interconnect").as_deref() == Some("Virtual Interface")
+            && matches!(
+                get(c"Physical Interconnect Location").as_deref(),
+                Some("File" | "RAM")
+            );
+        if url.is_none() && path.is_none() && !is_virtual {
+            return None;
+        }
+        Some(
+            url.as_deref()
+                .and_then(file_url_path)
+                .or(path)
+                .filter(|p| p.is_absolute()),
+        )
+    }
+
     struct Statfs {
         fstype: String,
         from: String,
@@ -795,7 +904,14 @@ mod imp {
     }
 
     pub fn physical_devices(path: &Path) -> io::Result<DeviceSet> {
+        devices_at(path, 0)
+    }
+
+    pub fn devices_at(path: &Path, nested: u32) -> io::Result<DeviceSet> {
         let st = statfs(path)?;
+        if st.fstype == "tmpfs" {
+            return Ok(DeviceSet::virtual_disk("memory (tmpfs)"));
+        }
         if matches!(st.fstype.as_str(), "smbfs" | "nfs" | "afpfs" | "webdav") {
             let (server, share) = parse_network_source(&st.from);
             let mut s = DeviceSet::new();
@@ -821,7 +937,15 @@ mod imp {
         if media == 0 {
             return Ok(DeviceSet::unknown(format!("no IOMedia for {bsd}")));
         }
-        let set: DeviceSet = physical_wholes(Obj(media)).iter().map(describe).collect();
+        let mut set = DeviceSet::new();
+        for whole in physical_wholes(Obj(media)) {
+            match image_file(&whole) {
+                Some(file) => set.0.extend(image_devices(file.as_deref(), nested).0),
+                None => {
+                    set.insert(describe(&whole));
+                }
+            }
+        }
         if set.is_empty() {
             return Ok(DeviceSet::unknown(format!("no whole disk for {bsd}")));
         }
@@ -969,8 +1093,28 @@ mod imp {
         }
     }
 
+    /// The devices behind whole disk `name`.
+    fn resolve(name: &str, nested: u32) -> DeviceSet {
+        if name.starts_with("loop") {
+            let file = read_trim(sys_block(name).join("loop/backing_file")).map(PathBuf::from);
+            return image_devices(file.as_deref(), nested);
+        }
+        // Memory, and network block devices (whose far end is hidden).
+        if ["ram", "zram", "nbd"].iter().any(|p| name.starts_with(p)) {
+            return DeviceSet::virtual_disk(name);
+        }
+        [describe(name)].into_iter().collect()
+    }
+
     pub fn physical_devices(path: &Path) -> io::Result<DeviceSet> {
+        devices_at(path, 0)
+    }
+
+    pub fn devices_at(path: &Path, nested: u32) -> io::Result<DeviceSet> {
         let m = mount_for(path)?;
+        if matches!(m.fstype.as_str(), "tmpfs" | "ramfs") {
+            return Ok(DeviceSet::virtual_disk(format!("memory ({})", m.fstype)));
+        }
         if matches!(FsType::from_os_name(&m.fstype), FsType::Smb | FsType::Nfs) {
             let (server, share) = parse_network_source(&m.source);
             let mut s = DeviceSet::new();
@@ -990,7 +1134,11 @@ mod imp {
         };
         let mut names = Vec::new();
         leaves(whole, &mut HashSet::new(), &mut names);
-        Ok(names.iter().map(|n| describe(n)).collect())
+        let mut set = DeviceSet::new();
+        for n in &names {
+            set.0.extend(resolve(n, nested).0);
+        }
+        Ok(set)
     }
 }
 
@@ -1007,8 +1155,9 @@ mod imp {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
-        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        BusTypeFileBackedVirtual, BusTypeVirtual, CreateFileW, GetDriveTypeW,
+        GetLogicalDriveStringsW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+        GetVolumePathNameW, FILE_SHARE_READ, FILE_SHARE_WRITE,
         IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Ioctl::{
@@ -1273,6 +1422,11 @@ mod imp {
             if got >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
                 // SAFETY: the ioctl filled at least the descriptor header.
                 let d = unsafe { &*(bytes.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
+                if d.BusType == BusTypeFileBackedVirtual || d.BusType == BusTypeVirtual {
+                    // A mounted VHD or a RAM disk. Finding the drive behind
+                    // it needs admin rights.
+                    return PhysicalDevice::VirtualDisk { hint: name };
+                }
                 removable = Some(d.RemovableMedia != 0);
                 let off = d.SerialNumberOffset as usize;
                 if off != 0 && off < got {
@@ -1469,6 +1623,29 @@ mod tests {
         // Unknown vs a known disk: not proven the same.
         assert!(!same_physical(&u, &d));
         assert!(same_physical(&d, &d));
+    }
+
+    #[test]
+    fn a_virtual_disk_is_never_a_separate_device() {
+        let v = set(vec![PhysicalDevice::VirtualDisk { hint: "x".into() }]);
+        assert!(v.has_unknown());
+        for other in [&v, &set(vec![unk()]), &set(vec![net("nas", "A")])] {
+            assert!(same_physical(&v, other) && same_physical(other, &v));
+        }
+        assert!(same_physical(&set(vec![disk("serial:A", "disk0")]), &v));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_urls() {
+        let p = |u| file_url_path(u);
+        assert_eq!(
+            p("file:///Volumes/My%20Disk/a%C3%A9%25.dmg"),
+            Some(PathBuf::from("/Volumes/My Disk/aé%.dmg"))
+        );
+        assert_eq!(p("file://localhost/a"), Some(PathBuf::from("/a")));
+        assert_eq!(p("ram://1000"), None);
+        assert_eq!(p("file:///a%2"), None);
     }
 
     #[test]

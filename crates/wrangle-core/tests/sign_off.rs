@@ -24,7 +24,7 @@ fn fixture() -> Fixture {
     let src = base.join("C001");
     fs::create_dir_all(&src).unwrap();
     fs::write(src.join("C001C001.MXF"), vec![3u8; 70_000]).unwrap();
-    for d in ["USB_1", "USB_2", "SSD_1", "SSD_2"] {
+    for d in ["USB_1", "USB_2", "SSD_1", "SSD_2", "IMG_1"] {
         fs::create_dir(base.join(d)).unwrap();
     }
     Fixture {
@@ -34,7 +34,8 @@ fn fixture() -> Fixture {
     }
 }
 
-/// `USB_*` folders report no identity; `SSD_*` are the same known disk.
+/// `USB_*` folders report no identity; `SSD_*` are the same known disk;
+/// `IMG_*` are disk images that can't be traced to a drive.
 struct Drives {
     base: PathBuf,
 }
@@ -63,6 +64,10 @@ impl Io for Drives {
         let dev = if top.starts_with("USB") {
             PhysicalDevice::Unknown {
                 hint: "bridge reports no serial".into(),
+            }
+        } else if top.starts_with("IMG") {
+            PhysicalDevice::VirtualDisk {
+                hint: "image file not found".into(),
             }
         } else {
             let id = if top.starts_with("SSD") { "SSD" } else { &top };
@@ -170,4 +175,25 @@ fn sign_off_never_overrides_a_failure() {
         !r.safe_to_format.safe,
         "inline is never safe, sign-off or not"
     );
+}
+
+#[test]
+fn an_untraceable_disk_image_is_no_second_copy_even_next_to_a_known_drive() {
+    let f = fixture();
+    let r = run(&f, ["SSD_1", "IMG_1"], None);
+    assert_eq!(r.outcome, Outcome::Verified);
+    let s = &r.safe_to_format;
+    assert!(!s.safe, "the image can be a file on that same drive");
+    assert!(
+        s.reasons
+            .iter()
+            .any(|x| x.contains("--unknown-drives-are-separate")),
+        "{:?}",
+        s.reasons
+    );
+
+    let r = run(&f, ["SSD_2", "IMG_1"], Some("JS"));
+    let s = &r.safe_to_format;
+    assert!(s.safe, "{:?}", s.reasons);
+    assert_eq!(s.counted_on_sign_off.len(), 1);
 }

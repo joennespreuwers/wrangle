@@ -260,6 +260,7 @@ A card is SAFE TO FORMAT only when **all** of these are true:
 - ≥ N verified copies (preset setting, default 2) in mode `dest` or `source+dest`
 - on **≥ N distinct physical devices**. Two folders on one drive count as 1. Device identity:
   - Local disks: the whole-disk identity (macOS DiskArbitration `DAMediaBSDName` of the whole disk + media UUID / serial; Linux `/sys/block` parent + serial; Windows physical drive number + serial), not the volume or partition.
+  - Disk images: the device that holds the image file, through any nesting. If that can't be found (always on Windows for now), the image overlaps with every other device.
   - APFS containers, Fusion drives, software RAID / LVM: the set of underlying physical disks. Two destinations whose disk sets overlap count as 1.
   - Hardware RAID enclosures and network shares: the host only sees one logical device. Two SMB/NFS shares on the same server (same host + server-reported volume ID) count as 1.
   - **Unknown identity counts as the same device** as anything else unknown on the same bus/host. The UI says so and the user can explicitly sign off on an override, which is recorded in the report.

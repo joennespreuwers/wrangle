@@ -5,8 +5,9 @@
 //! * on at least N distinct physical devices (two folders on one drive, or
 //!   two volumes in one APFS container, count once; unknown identities count
 //!   as the same device unless someone signs off (initials, recorded in the
-//!   report) that they are separate drives; a copy on the card's own device
-//!   does not count),
+//!   report) that they are separate drives; a disk image counts as the drive
+//!   that holds it, and as every drive when that one can't be found; a copy
+//!   on the card's own device does not count),
 //! * every file of the scan verified on each counted copy, zero failures
 //!   anywhere,
 //! * an MHL generation written on each counted copy,
@@ -18,7 +19,7 @@ use crate::engine::{Ctx, StopReason};
 use crate::journal::{DestState, FdState};
 use crate::VerifyMode;
 use serde::Serialize;
-use wrangle_io::{same_physical, DeviceSet, PhysicalDevice};
+use wrangle_io::{same_physical, DeviceSet};
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct SafeToFormat {
@@ -92,12 +93,8 @@ fn same_device(a: &DeviceSet, b: &DeviceSet, signed: bool) -> bool {
     if !signed {
         return same_physical(a, b);
     }
-    let known = |s: &DeviceSet| -> DeviceSet {
-        s.iter()
-            .filter(|d| !matches!(d, PhysicalDevice::Unknown { .. }))
-            .cloned()
-            .collect()
-    };
+    let known =
+        |s: &DeviceSet| -> DeviceSet { s.iter().filter(|d| d.is_identified()).cloned().collect() };
     let (ka, kb) = (known(a), known(b));
     !ka.is_empty() && !kb.is_empty() && same_physical(&ka, &kb)
 }

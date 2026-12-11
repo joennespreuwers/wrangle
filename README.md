@@ -51,8 +51,8 @@ what is really on the media, writes ASC MHL, and tells you when the card is
 **SAFE TO FORMAT**
 
 - Shown only when N copies (`--copies`, default 2) are verified, with MHL, on
-  separate **physical** drives (two folders on one disk, or a copy on the
-  card's own device, don't count), with no failures and an unchanged card.
+  separate **physical** drives (two folders on one disk, a disk image on
+  the same disk, or a copy on the card's own device, don't count), with no failures and an unchanged card.
 - Otherwise **NOT SAFE**, with every reason.
 - Some USB bridges and RAID boxes report no drive identity; those count as
   one drive unless you sign off that they are separate

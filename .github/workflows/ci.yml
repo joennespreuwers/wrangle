@@ -36,6 +36,10 @@ jobs:
       - run: cargo test -p wrangle-io --test cache_bypass -- --test-threads=1 --nocapture
         env:
           WRANGLE_CACHE_TEST: "1"
+      # A disk image counts as the drive that holds it (plan §3.7).
+      - run: cargo test -p wrangle-io --test device -- --test-threads=1 --nocapture
+        env:
+          WRANGLE_DEVICE_TEST: "1"
 
   cache-bypass-linux:
     runs-on: ubuntu-latest
@@ -49,3 +53,8 @@ jobs:
           BIN=$(cargo test -p wrangle-io --test cache_bypass --no-run --message-format=json \
             | jq -r 'select(.profile.test == true and .target.name == "cache_bypass") | .executable')
           sudo WRANGLE_CACHE_TEST=1 "$BIN" --test-threads=1 --nocapture
+      # A loop device counts as the drive that holds its file (plan §3.7).
+      - run: |
+          BIN=$(cargo test -p wrangle-io --test device --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "device") | .executable')
+          sudo WRANGLE_DEVICE_TEST=1 "$BIN" --test-threads=1 --nocapture

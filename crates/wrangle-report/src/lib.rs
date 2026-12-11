@@ -460,6 +460,7 @@ fn device(d: &wrangle_io::PhysicalDevice) -> String {
         } => format!("{bsd_or_kernel_name} {id}"),
         wrangle_io::PhysicalDevice::Network { server, share } => format!("//{server}/{share}"),
         wrangle_io::PhysicalDevice::Unknown { hint } => format!("unknown ({hint})"),
+        wrangle_io::PhysicalDevice::VirtualDisk { hint } => format!("virtual ({hint})"),
     }
 }
 

@@ -1450,6 +1450,10 @@ public enum PhysicalDevice: Codable, Sendable, Equatable {
     /// Identity could not be established. Conservative: same as any other
     /// `Unknown`.
     case unknown(PhysicalDeviceUnknown)
+    /// Storage that isn't a drive of its own: a disk image whose own drive
+    /// could not be found (it can be on any of the others), or memory.
+    /// Never a separate copy. Since API 1.1.
+    case virtualDisk(PhysicalDeviceVirtualDisk)
     /// A `kind` from a newer daemon: ignore it.
     case unrecognized(String)
 
@@ -1461,6 +1465,7 @@ public enum PhysicalDevice: Codable, Sendable, Equatable {
         case .disk(_): return "disk"
         case .network(_): return "network"
         case .unknown(_): return "unknown"
+        case .virtualDisk(_): return "virtual_disk"
         case .unrecognized(let t): return t
         }
     }
@@ -1471,6 +1476,7 @@ public enum PhysicalDevice: Codable, Sendable, Equatable {
         case "disk": self = .disk(try PhysicalDeviceDisk(from: decoder))
         case "network": self = .network(try PhysicalDeviceNetwork(from: decoder))
         case "unknown": self = .unknown(try PhysicalDeviceUnknown(from: decoder))
+        case "virtual_disk": self = .virtualDisk(try PhysicalDeviceVirtualDisk(from: decoder))
         default: self = .unrecognized(tag)
         }
     }
@@ -1480,6 +1486,7 @@ public enum PhysicalDevice: Codable, Sendable, Equatable {
         case .disk(let v): try v.encode(to: encoder)
         case .network(let v): try v.encode(to: encoder)
         case .unknown(let v): try v.encode(to: encoder)
+        case .virtualDisk(let v): try v.encode(to: encoder)
         case .unrecognized: break
         }
         var c = encoder.container(keyedBy: TagKey.self)
@@ -2531,9 +2538,6 @@ public struct VerifyTask: Codable, Sendable, Equatable {
     }
 }
 
-/// True if `a` and `b` share a physical device, or if both contain
-/// [`PhysicalDevice::Unknown`] (unknown identity is never proof of a
-/// distinct device). Two network shares on the same server overlap.
 /// A mounted volume and the names a preset can use for it (plan §4, §5.4:
 /// destinations by volume label or UUID, never by drive letter or mount
 /// point).
@@ -3153,6 +3157,26 @@ public struct PhysicalDeviceNetwork: Codable, Sendable, Equatable {
 /// Identity could not be established. Conservative: same as any other
 /// `Unknown`.
 public struct PhysicalDeviceUnknown: Codable, Sendable, Equatable {
+    public var hint: String
+
+    public init(hint: String) {
+        self.hint = hint
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case hint = "hint"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.hint = try c.decode(String.self, forKey: .hint)
+    }
+}
+
+/// Storage that isn't a drive of its own: a disk image whose own drive
+/// could not be found (it can be on any of the others), or memory.
+/// Never a separate copy. Since API 1.1.
+public struct PhysicalDeviceVirtualDisk: Codable, Sendable, Equatable {
     public var hint: String
 
     public init(hint: String) {

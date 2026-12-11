@@ -174,6 +174,11 @@ hardware test rig (plan §8.7).
 - on N **distinct physical devices**. Two folders on one drive, or two
   volumes in one APFS container, count once. A copy on the card's own device
   does not count.
+- A mounted disk image (`.dmg`, `.sparsebundle`, a Linux loop device) counts
+  as the drive that holds its file. When that drive can't be found, the image
+  counts as the same device as every other copy: it could be a file on any of
+  them. That is always so for a mounted VHD on Windows. A RAM disk is treated
+  the same way.
 - Drives that report no identity (some USB bridges, RAID enclosures) count
   as one device. The exception is when someone signs off with their initials
   that they are separate (`--unknown-drives-are-separate JS`). The sign-off is
