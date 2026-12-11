@@ -6,6 +6,7 @@ use crate::scan::Scan;
 use crate::{ExistingFolder, JobSpec};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use wrangle_io::{same_physical, DeviceSet, FsType};
 
@@ -15,8 +16,10 @@ pub enum PreflightError {
     Scan(std::io::Error),
     #[error("no destinations given")]
     NoDestinations,
-    #[error("source has no folder name to copy into the destination: {0}")]
+    #[error("source has no folder name to copy into the destination: {0}. Give the card a name (--name)")]
     SourceHasNoName(PathBuf),
+    #[error("{0}")]
+    BadCardName(String),
     #[error("destination is not an existing folder: {0}")]
     DestinationMissing(PathBuf),
     #[error("destination given twice: {0}")]
@@ -66,6 +69,7 @@ impl PreflightError {
             PreflightError::Scan(_) => "scan",
             PreflightError::NoDestinations => "no_destinations",
             PreflightError::SourceHasNoName(_) => "source_has_no_name",
+            PreflightError::BadCardName(_) => "bad_card_name",
             PreflightError::DestinationMissing(_) => "destination_missing",
             PreflightError::DuplicateDestination(_) => "duplicate_destination",
             PreflightError::Nested { .. } => "nested",
@@ -106,6 +110,18 @@ pub enum Warning {
     AlreadyOffloaded { jobs: Vec<String> },
     /// An MHL could not be written on a destination.
     MhlNotWritten { destination: usize, reason: String },
+    /// A drive became very slow, or stopped responding, during the job.
+    /// Raised at most once per drive and run. Since 1.1.
+    SlowDrive {
+        /// `null`: the source.
+        destination: Option<usize>,
+        path: PathBuf,
+        stage: crate::Stage,
+        /// Over the last stretch. 0: nothing moved at all.
+        bytes_per_sec: f64,
+        /// Its speed earlier in this stage, when that was clearly higher.
+        usual_bytes_per_sec: Option<f64>,
+    },
     /// Symlinks on the source are not followed or copied.
     SymlinksSkipped { count: usize },
     /// Zero-byte files are often a camera fault (plan §5.2).
@@ -119,7 +135,7 @@ pub enum Warning {
 }
 
 pub(crate) struct Plan {
-    /// `<dest>/<subfolder>/<source name>` per destination, in input order.
+    /// `<dest>/<subfolder>/<card name>` per destination, in input order.
     pub roots: Vec<PathBuf>,
     /// Per destination: per scanned file, is it already there (merge)?
     /// Empty when the destination folder is new.
@@ -166,6 +182,7 @@ fn check_names(
     dc: &Path,
     root: &Path,
     subfolder: &Path,
+    card_name: Option<&str>,
     scan: &Scan,
 ) -> Result<(), PreflightError> {
     let fs = io
@@ -173,6 +190,14 @@ fn check_names(
         .map(|t| family(&t))
         .unwrap_or(FsFamily::Unknown);
     let mut issues = Vec::new();
+    if let Some(n) = card_name {
+        if let Err(problem) = names::check_name(OsStr::new(n), fs) {
+            return Err(PreflightError::BadCardName(format!(
+                "card name {n:?} cannot be used on {} ({fs}): {problem}",
+                dc.display()
+            )));
+        }
+    }
     for c in subfolder.components() {
         if let Err(problem) = names::check_name(c.as_os_str(), fs) {
             issues.push(names::NameIssue {
@@ -235,10 +260,16 @@ pub(crate) fn preflight(
         return Err(PreflightError::NoDestinations);
     }
     let source = canon(&spec.source)?;
-    let name = source
-        .file_name()
-        .ok_or_else(|| PreflightError::SourceHasNoName(source.clone()))?
-        .to_owned();
+    let name = match &spec.card_name {
+        Some(n) => {
+            crate::naming::check_card_name(n).map_err(PreflightError::BadCardName)?;
+            n.into()
+        }
+        None => source
+            .file_name()
+            .ok_or_else(|| PreflightError::SourceHasNoName(source.clone()))?
+            .to_owned(),
+    };
 
     if !spec.subfolders.is_empty() && spec.subfolders.len() != spec.destinations.len() {
         return Err(PreflightError::BadSubfolder(PathBuf::from(format!(
@@ -303,7 +334,7 @@ pub(crate) fn preflight(
             .map(|(_, f)| f.size)
             .sum();
         preexisting.push(existing);
-        check_names(io, &dc, &root, sub, scan)?;
+        check_names(io, &dc, &root, sub, spec.card_name.as_deref(), scan)?;
         probe_writable(&dc)?;
         let vol = wrangle_io::volume_id(&dc).map_err(|error| PreflightError::Io {
             path: d.clone(),
@@ -517,6 +548,33 @@ impl std::fmt::Display for Warning {
                 destination,
                 reason,
             } => format!("no MHL written on destination {destination}: {reason}"),
+            Warning::SlowDrive {
+                path,
+                bytes_per_sec,
+                usual_bytes_per_sec,
+                ..
+            } => {
+                let path = path.display();
+                let mb = |b: f64| format!("{:.1} MB/s", b / 1e6);
+                let what = match usual_bytes_per_sec {
+                    _ if *bytes_per_sec < 1e3 => {
+                        format!("{path} has stopped responding. The job waits for it")
+                    }
+                    Some(u) => format!(
+                        "{path} has become very slow: {}, it was {}. It slows down the whole job",
+                        mb(*bytes_per_sec),
+                        mb(*u)
+                    ),
+                    None => format!(
+                        "{path} is very slow: {}. It slows down the whole job",
+                        mb(*bytes_per_sec)
+                    ),
+                };
+                format!(
+                    "{what}. Check its cable, port and temperature; you can pause, reconnect it \
+                     and resume"
+                )
+            }
             Warning::AlreadyOffloaded { jobs } => format!(
             "a card with exactly these contents was already offloaded (job {}): check it is not \
              a card that should have been formatted",

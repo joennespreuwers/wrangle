@@ -19,19 +19,22 @@
 use crate::engine::Ctx;
 use crate::io::{SharedIo, WriteFile};
 use crate::journal::{DestState, FdState};
+use crate::speed::Meter;
 use crate::{Event, JobError, Stage, Throttle};
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, SendTimeoutError, Sender};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use wrangle_hash::{Digest, HashAlgo, MultiHasher};
 use wrangle_io::{BufPool, PooledBuf, SyncMethod};
 
 const CHANNEL_DEPTH: usize = 4;
 const READ_ATTEMPTS: u32 = 3;
+/// While waiting for a drive, how often to check whether it is slow.
+const SPEED_CHECK: Duration = Duration::from_millis(500);
 
 enum Msg {
     Begin(usize),
@@ -71,6 +74,18 @@ struct Pipeline {
     handles: Vec<std::thread::JoinHandle<()>>,
     unavailable: Arc<Vec<AtomicBool>>,
     inflight: BTreeMap<usize, InFlight>,
+    source_meter: Meter,
+    /// Per destination.
+    meters: Vec<Arc<Meter>>,
+}
+
+impl Pipeline {
+    fn check_speeds(&self, ctx: &mut Ctx) {
+        ctx.check_speed(Stage::Copy, None, &self.source_meter);
+        for (d, m) in self.meters.iter().enumerate() {
+            ctx.check_speed(Stage::Copy, Some(d), m);
+        }
+    }
 }
 
 pub(crate) fn copy_pass(ctx: &mut Ctx, dirs: &[PathBuf]) -> Result<(), JobError> {
@@ -166,6 +181,16 @@ pub(crate) fn copy_pass(ctx: &mut Ctx, dirs: &[PathBuf]) -> Result<(), JobError>
     // Close the pipeline and settle every result.
     p.senders.clear();
     p.hasher = None;
+    // The last files may still be flushing: keep an eye on the drives.
+    loop {
+        absorb(ctx, &mut p, false)?;
+        if p.inflight.is_empty() || p.handles.iter().all(|h| h.is_finished()) {
+            break;
+        }
+        if !wait_one(&mut p, SPEED_CHECK) {
+            p.check_speeds(ctx);
+        }
+    }
     for h in std::mem::take(&mut p.handles) {
         h.join().expect("copy worker panicked");
     }
@@ -252,7 +277,8 @@ fn read_file(
             hash: None,
         },
     );
-    send(p, targets, || Msg::Begin(idx));
+    send(ctx, p, targets, || Msg::Begin(idx));
+    p.source_meter.begin_file(size);
 
     let mut file_done = 0u64;
     let end = loop {
@@ -260,13 +286,18 @@ fn read_file(
             break ReadEnd::Stopped;
         }
         let mut buf = pool.take();
-        match reader.read_chunk(&mut buf) {
+        let read = p.source_meter.chunk(
+            || reader.read_chunk(&mut buf),
+            |r| *r.as_ref().unwrap_or(&0) as u64,
+        );
+        match read {
             Ok(0) => break ReadEnd::Ok,
             Ok(n) => {
                 file_done += n as u64;
                 let shared = Arc::new(buf);
-                send(p, targets, || Msg::Data(Arc::clone(&shared)));
+                send(ctx, p, targets, || Msg::Data(Arc::clone(&shared)));
                 if throttle.ready() {
+                    p.check_speeds(ctx);
                     ctx.emit(Event::Progress {
                         stage: Stage::Copy,
                         done_bytes: *done + file_done,
@@ -277,6 +308,7 @@ fn read_file(
             Err(e) => break ReadEnd::Error(e),
         }
     };
+    p.source_meter.end_file(matches!(end, ReadEnd::Ok));
     let end = match end {
         // A reader that ends early (lying EOF, a truncating driver) would
         // otherwise give consistent short copies that verify against their
@@ -291,7 +323,7 @@ fn read_file(
         }
         other => other,
     };
-    send(p, targets, || Msg::End(matches!(end, ReadEnd::Ok)));
+    send(ctx, p, targets, || Msg::End(matches!(end, ReadEnd::Ok)));
     if matches!(end, ReadEnd::Ok) {
         *done += file_done;
     }
@@ -311,12 +343,16 @@ fn needs_hash_only(ctx: &Ctx, idx: usize) -> bool {
             .any(|(d, fd)| fd.preexisting && fd.state == FdState::Written && ctx.dest_active(d))
 }
 
-fn send(p: &Pipeline, targets: &[usize], m: impl Fn() -> Msg) {
+fn send(ctx: &mut Ctx, p: &Pipeline, targets: &[usize], m: impl Fn() -> Msg) {
     for &d in targets {
         if let Some(s) = &p.senders[d] {
             // A consumer only disconnects if its thread panicked; the join
             // surfaces that.
-            let _ = s.send(m());
+            let mut msg = m();
+            while let Err(SendTimeoutError::Timeout(back)) = s.send_timeout(msg, SPEED_CHECK) {
+                msg = back;
+                p.check_speeds(ctx);
+            }
         }
     }
     if let Some(h) = &p.hasher {
@@ -376,12 +412,14 @@ fn take_hash(p: &mut Pipeline, (idx, h): (usize, Option<Vec<Digest>>)) {
         .hash = Some(h);
 }
 
-/// Waits for at least one result message.
-fn wait_one(p: &mut Pipeline) {
+/// Waits for a result message. Returns false if none came within `t`.
+fn wait_one(p: &mut Pipeline, t: Duration) -> bool {
     crossbeam_channel::select! {
         recv(p.res_rx) -> m => if let Ok(m) = m { take_result(p, m) },
         recv(p.hash_rx) -> m => if let Ok(m) = m { take_hash(p, m) },
+        default(t) => return false,
     }
+    true
 }
 
 /// Applies finished results to the journal. With `block`, waits until every
@@ -407,7 +445,9 @@ fn absorb(ctx: &mut Ctx, p: &mut Pipeline, block: bool) -> Result<(), JobError> 
         if !block || p.inflight.is_empty() {
             return Ok(());
         }
-        wait_one(p);
+        if !wait_one(p, SPEED_CHECK) {
+            p.check_speeds(ctx);
+        }
     }
 }
 
@@ -418,7 +458,9 @@ fn absorb_until(ctx: &mut Ctx, p: &mut Pipeline, idx: usize) -> Result<(), JobEr
         if !p.inflight.contains_key(&idx) {
             return Ok(());
         }
-        wait_one(p);
+        if !wait_one(p, SPEED_CHECK) {
+            p.check_speeds(ctx);
+        }
     }
 }
 
@@ -523,16 +565,20 @@ fn spawn(ctx: &Ctx) -> Pipeline {
     let (hash_tx, hash_rx) = unbounded();
     let unavailable: Arc<Vec<AtomicBool>> =
         Arc::new((0..n_dest).map(|_| AtomicBool::new(false)).collect());
-    let entries: Arc<Vec<(PathBuf, SystemTime)>> = Arc::new(
+    let entries: Arc<Vec<(PathBuf, SystemTime, u64)>> = Arc::new(
         ctx.data
             .files
             .iter()
-            .map(|f| (f.rel.clone(), f.mtime))
+            .map(|f| (f.rel.clone(), f.mtime, f.size))
             .collect(),
     );
+    let policy = &ctx.opts.slow_drive;
+    let meters: Vec<Arc<Meter>> = (0..n_dest)
+        .map(|_| Arc::new(Meter::new(policy.clone())))
+        .collect();
     let mut senders = Vec::new();
     let mut handles = Vec::new();
-    for d in 0..n_dest {
+    for (d, meter) in meters.iter().enumerate() {
         if !ctx.dest_active(d) {
             senders.push(None);
             continue;
@@ -546,6 +592,7 @@ fn spawn(ctx: &Ctx) -> Pipeline {
             io: Arc::clone(&ctx.opts.io),
             unavailable: Arc::clone(&unavailable),
             out: res_tx.clone(),
+            meter: Arc::clone(meter),
         };
         handles.push(
             std::thread::Builder::new()
@@ -570,6 +617,8 @@ fn spawn(ctx: &Ctx) -> Pipeline {
         handles,
         unavailable,
         inflight: BTreeMap::new(),
+        source_meter: Meter::new(policy.clone()),
+        meters,
     }
 }
 
@@ -612,10 +661,11 @@ pub(crate) fn temp_name(final_path: &Path) -> PathBuf {
 struct Writer {
     d: usize,
     root: PathBuf,
-    entries: Arc<Vec<(PathBuf, SystemTime)>>,
+    entries: Arc<Vec<(PathBuf, SystemTime, u64)>>,
     io: SharedIo,
     unavailable: Arc<Vec<AtomicBool>>,
     out: Sender<(usize, usize, WriteResult)>,
+    meter: Arc<Meter>,
 }
 
 struct Current {
@@ -652,7 +702,8 @@ impl Writer {
                 Msg::Data(buf) => {
                     if let Some(c) = cur.as_mut() {
                         if let Some(f) = c.file.as_mut() {
-                            if let Err(e) = f.write_all(&buf) {
+                            let n = buf.len() as u64;
+                            if let Err(e) = self.meter.chunk(|| f.write_all(&buf), |_| n) {
                                 c.file = None;
                                 c.problem = Some(self.classify("write error", e));
                             }
@@ -669,10 +720,11 @@ impl Writer {
                         (true, Some(p)) => p,
                         (true, None) => {
                             let f = c.file.expect("file present without a problem");
-                            let (rel, mtime) = &self.entries[c.idx];
+                            let (rel, mtime, _) = &self.entries[c.idx];
                             self.finish(f, &c.temp, &self.root.join(rel), *mtime)
                         }
                     };
+                    self.meter.end_file(matches!(result, WriteResult::Done(_)));
                     if !matches!(result, WriteResult::Done(_)) && c.created {
                         // Only ever remove a temp file this writer created.
                         let _ = std::fs::remove_file(&c.temp);
@@ -684,6 +736,7 @@ impl Writer {
     }
 
     fn begin(&self, idx: usize) -> Current {
+        self.meter.begin_file(self.entries[idx].2);
         let temp = temp_name(&self.root.join(&self.entries[idx].0));
         let mut c = Current {
             idx,
@@ -720,7 +773,7 @@ impl Writer {
         // Some filesystems can't store it exactly (FAT: 2 s); never used for
         // verification (plan §5.3).
         let _ = f.set_modified(mtime);
-        let method = match f.finish() {
+        let method = match self.meter.flush(|| f.finish()) {
             Ok(m) => m,
             Err(e) => return self.classify("flush failed", e),
         };

@@ -269,7 +269,7 @@ pub enum Event {
     VerifyDone {
         task_id: String,
         state: VerifyState,
-        /// 0 matches, 1 error, 3 mismatch.
+        /// 0 matches, 1 error, 3 mismatch, 5 cancelled.
         exit_code: i32,
     },
 }
@@ -328,6 +328,12 @@ pub struct OffloadRequest {
     /// Destinations, after the preset's own.
     #[serde(default)]
     pub destinations: Vec<PresetDest>,
+    /// Name of the card folder on every destination, e.g. `A001` for a card
+    /// that mounts as `Untitled`. Also the card's label for the preset's
+    /// rules and the `{reel}` and `{card_label}` tokens. Default: the source
+    /// folder's name. Since 1.1.
+    #[serde(default)]
+    pub card_name: Option<String>,
     #[serde(default)]
     pub preset: Option<PresetRef>,
     /// Folder template between each destination and the card, e.g.
@@ -526,6 +532,8 @@ pub enum VerifyState {
     Mismatch,
     /// The history could not be read at all.
     Error,
+    /// Stopped by `verify.cancel`: no verdict. Since 1.1.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -534,7 +542,8 @@ pub struct VerifyTask {
     pub path: PathBuf,
     pub state: VerifyState,
     pub files_done: u64,
-    /// When the history could not be read.
+    /// Why there is no result: the history could not be read, or the task
+    /// was stopped.
     pub error: Option<String>,
     pub result: Option<VerifyResult>,
 }

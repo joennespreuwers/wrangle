@@ -104,12 +104,18 @@ fn internal(e: impl std::fmt::Display) -> RpcError {
     err(code::INTERNAL_ERROR, e.to_string())
 }
 
+/// A folder verification this daemon runs or ran.
+struct Verify {
+    task: Mutex<VerifyTask>,
+    cancel: AtomicBool,
+}
+
 pub struct Daemon {
     pub(crate) cfg: Config,
     started_unix: i64,
     pub(crate) bus: Bus,
     jobs: Mutex<HashMap<String, Arc<Live>>>,
-    verifies: Mutex<HashMap<String, Arc<Mutex<VerifyTask>>>>,
+    verifies: Mutex<HashMap<String, Arc<Verify>>>,
     clients: AtomicU32,
     stopping: AtomicBool,
     /// A forced stop: running folder verifications give up.
@@ -171,8 +177,8 @@ impl Daemon {
             .lock()
             .expect("verifies")
             .values()
-            .filter_map(|t| {
-                let t = t.lock().expect("task");
+            .filter_map(|v| {
+                let t = v.task.lock().expect("task");
                 (t.state == VerifyState::Running).then(|| t.task_id.clone())
             })
             .collect();
@@ -901,30 +907,59 @@ impl Daemon {
             unix_now(),
             self.task_ids.fetch_add(1, Ordering::Relaxed)
         );
-        let task = Arc::new(Mutex::new(VerifyTask {
-            task_id: task_id.clone(),
-            path: path.clone(),
-            state: VerifyState::Running,
-            files_done: 0,
-            error: None,
-            result: None,
-        }));
+        let verify = Arc::new(Verify {
+            task: Mutex::new(VerifyTask {
+                task_id: task_id.clone(),
+                path: path.clone(),
+                state: VerifyState::Running,
+                files_done: 0,
+                error: None,
+                result: None,
+            }),
+            cancel: AtomicBool::new(false),
+        });
         self.verifies
             .lock()
             .expect("verifies")
-            .insert(task_id.clone(), Arc::clone(&task));
+            .insert(task_id.clone(), Arc::clone(&verify));
         let d = Arc::clone(self);
         let id = task_id.clone();
         let h = std::thread::Builder::new()
             .name(format!("wrangled-{task_id}"))
-            .spawn(move || d.run_verify(id, path, task))
+            .spawn(move || d.run_verify(id, path, verify))
             .map_err(internal)?;
         self.workers.lock().expect("workers").push(h);
         self.update_power();
         Ok(VerifyStarted { task_id })
     }
 
-    fn run_verify(self: Arc<Self>, id: String, path: PathBuf, task: Arc<Mutex<VerifyTask>>) {
+    fn verify(&self, id: &str) -> Result<Arc<Verify>, RpcError> {
+        self.verifies
+            .lock()
+            .expect("verifies")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| err(code::NOT_FOUND, format!("no verify task {id}")))
+    }
+
+    fn verify_cancel(&self, id: &str) -> Result<Empty, RpcError> {
+        let v = self.verify(id)?;
+        let state = v.task.lock().expect("task").state;
+        match state {
+            VerifyState::Running => {
+                v.cancel.store(true, Ordering::SeqCst);
+                Ok(Empty {})
+            }
+            VerifyState::Cancelled => Ok(Empty {}),
+            _ => Err(err(
+                code::BAD_REQUEST,
+                format!("{id} already finished; there is nothing to cancel"),
+            )),
+        }
+    }
+
+    fn run_verify(self: Arc<Self>, id: String, path: PathBuf, v: Arc<Verify>) {
+        let task = &v.task;
         let mut n = 0u64;
         let mut last = Instant::now() - Duration::from_secs(1);
         let on_file = |p: &Path| {
@@ -940,7 +975,7 @@ impl Daemon {
             }
         };
         let res = wrangle_core::verify_folder_until(&path, on_file, &|| {
-            self.stop_verifies.load(Ordering::SeqCst)
+            v.cancel.load(Ordering::SeqCst) || self.stop_verifies.load(Ordering::SeqCst)
         });
         let (state, code) = {
             let mut t = task.lock().expect("task");
@@ -998,6 +1033,11 @@ impl Daemon {
                         VerifyState::Mismatch
                     };
                     (t.state, if ok { 0 } else { 3 })
+                }
+                Ok(None) if v.cancel.load(Ordering::SeqCst) => {
+                    t.error = Some("cancelled before it finished".into());
+                    t.state = VerifyState::Cancelled;
+                    (VerifyState::Cancelled, 5)
                 }
                 Ok(None) => {
                     t.error = Some("stopped before it finished: the daemon was shut down".into());
@@ -1130,17 +1170,11 @@ impl Handler for DaemonHandler {
             method::PRESET_DELETE => result(d.preset_delete(&params::<PresetName>(p)?.name)?),
             method::VERIFY_START => result(d.verify_start(params::<VerifyParams>(p)?.path)?),
             method::VERIFY_GET => {
-                let id = params::<VerifyRef>(p)?.task_id;
-                let t = d
-                    .verifies
-                    .lock()
-                    .expect("verifies")
-                    .get(&id)
-                    .cloned()
-                    .ok_or_else(|| err(code::NOT_FOUND, format!("no verify task {id}")))?;
-                let t = t.lock().expect("task").clone();
+                let v = d.verify(&params::<VerifyRef>(p)?.task_id)?;
+                let t = v.task.lock().expect("task").clone();
                 result(t)
             }
+            method::VERIFY_CANCEL => result(d.verify_cancel(&params::<VerifyRef>(p)?.task_id)?),
             method::CATALOG_SEARCH => {
                 let s: SearchParams = params(p)?;
                 let hits =

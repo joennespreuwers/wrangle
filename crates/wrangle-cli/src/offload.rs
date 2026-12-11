@@ -24,6 +24,12 @@ pub struct OffloadArgs {
     /// `wrangle volumes`).
     #[arg(short, long = "dest")]
     dest: Vec<PathBuf>,
+    /// Name of the card folder on the destinations, e.g. A001 for a card
+    /// that mounts as "Untitled". Also used as {reel} and {card_label}, and
+    /// checked against the preset's card rules. Default: the source folder's
+    /// name.
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
     /// A preset: a TOML file, or the name of one saved in the daemon's
     /// presets folder. Command-line options override it.
     #[arg(short, long)]
@@ -126,6 +132,7 @@ pub fn request(a: &OffloadArgs) -> Result<OffloadRequest, String> {
             .iter()
             .map(|d| PresetDest::Path(absolute(d)))
             .collect(),
+        card_name: a.name.clone(),
         preset,
         path: a.path.clone(),
         tokens,

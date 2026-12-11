@@ -293,6 +293,29 @@ fn parse_template(t: &str) -> Result<Vec<Piece>, String> {
     Ok(out)
 }
 
+/// Is `name` usable as the card folder's name? What a destination's
+/// filesystem allows on top of this is checked in preflight.
+pub fn check_card_name(name: &str) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("bad card name {name:?}: {why}"));
+    if name.trim().is_empty() {
+        return bad("it is empty");
+    }
+    if name != name.trim() {
+        return bad("it starts or ends with a space");
+    }
+    if name == "." || name == ".." || name.contains(['/', '\\']) {
+        return bad("it must be one plain folder name; use --path for the folders above it");
+    }
+    if name.contains(['{', '}']) {
+        return bad("tokens only work in --path");
+    }
+    // Wrangle's own folders on a destination.
+    if name.eq_ignore_ascii_case("_reports") || name.eq_ignore_ascii_case("ascmhl") {
+        return bad("Wrangle uses that folder name itself");
+    }
+    Ok(())
+}
+
 /// Token values for one job.
 #[derive(Debug, Clone)]
 pub struct Tokens {
@@ -303,21 +326,23 @@ pub struct Tokens {
 
 impl Tokens {
     /// Built-ins for a card, then `custom` on top (preset tokens, then
-    /// command-line tokens: later wins).
+    /// command-line tokens: later wins). `label` is the card's name: the
+    /// source folder's, unless another one was given.
     pub fn for_card(
         source: &Path,
+        label: &str,
         date: NaiveDate,
         camera: Option<String>,
         custom: &BTreeMap<String, String>,
     ) -> Tokens {
-        let label = source
+        let source_name = source
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let mut v = BTreeMap::new();
-        v.insert("source_name".into(), label.clone());
-        v.insert("card_label".into(), label.clone());
-        v.insert("reel".into(), label);
+        v.insert("source_name".into(), source_name);
+        v.insert("card_label".into(), label.to_string());
+        v.insert("reel".into(), label.to_string());
         v.insert(
             "machine".into(),
             hostname().unwrap_or_else(|| "machine".into()),
@@ -445,7 +470,8 @@ mod tests {
         custom.insert("production".into(), "Night Shoot".into());
         custom.insert("shootday".into(), "3".into());
         Tokens::for_card(
-            Path::new("/Volumes/A003"),
+            Path::new("/Volumes/Untitled"),
+            "A003",
             NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
             Some("A".into()),
             &custom,
@@ -460,6 +486,26 @@ mod tests {
         assert_eq!(p, PathBuf::from("Night Shoot/20261203_Day03/A/A003"));
         assert_eq!(toks().expand("{date}").unwrap(), PathBuf::from("20261203"));
         assert_eq!(toks().expand("{{x}}").unwrap(), PathBuf::from("{x}"));
+    }
+
+    #[test]
+    fn a_given_card_name_replaces_the_label_but_not_the_source_name() {
+        let t = toks();
+        assert_eq!(t.values["card_label"], "A003");
+        assert_eq!(t.values["source_name"], "Untitled");
+    }
+
+    #[test]
+    fn card_names_are_one_plain_folder() {
+        for ok in ["A001", "A001 cam B", "Zoë_01", "v1.2"] {
+            assert_eq!(check_card_name(ok), Ok(()));
+        }
+        for bad in [
+            "", " ", " A001", "A001 ", ".", "..", "a/b", "a\\b", "/A001", "{reel}", "_reports",
+            "ASCMHL",
+        ] {
+            assert!(check_card_name(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

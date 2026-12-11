@@ -7,6 +7,7 @@ use crate::journal::{
 use crate::mhl::SourceHistory;
 use crate::preflight::{self, PreflightError, Warning};
 use crate::scan::{self, Scan};
+use crate::speed::Meter;
 use crate::{
     copy, safe, verify, DestFile, DestStatus, DestinationResult, DestinationState, Event,
     FileResult, JobError, JobReport, JobSpec, Outcome, RunOptions, Stage, Timings, VerifyMode,
@@ -38,9 +39,31 @@ pub(crate) struct Ctx<'a> {
     pub source_history: SourceHistory,
     /// Warnings raised after preflight (MHL, devices).
     pub warnings: Vec<Warning>,
+    /// Drives already reported as slow in this run (`None`: the source).
+    slow: Vec<Option<usize>>,
 }
 
 impl<'a> Ctx<'a> {
+    /// Warns, once per drive, when `who` (`None`: the source) is too slow.
+    pub fn check_speed(&mut self, stage: Stage, who: Option<usize>, m: &Meter) {
+        if self.slow.contains(&who) || who.is_some_and(|d| !self.dest_active(d)) {
+            return;
+        }
+        let Some(s) = m.check() else { return };
+        self.slow.push(who);
+        let path = match who {
+            Some(d) => self.data.dests[d].root.clone(),
+            None => self.data.job.source.clone(),
+        };
+        self.warn(Warning::SlowDrive {
+            destination: who,
+            path,
+            stage,
+            bytes_per_sec: s.bytes_per_sec,
+            usual_bytes_per_sec: s.usual,
+        });
+    }
+
     /// Checks file `idx`'s copy-stream hashes against the card's MHL
     /// history. Returns the problem, if any.
     pub fn check_source_history(&self, idx: usize) -> Option<String> {
@@ -327,6 +350,7 @@ pub fn start(
                 subfolder: spec.subfolder.clone(),
                 tokens: spec.tokens.clone(),
                 unknown_devices_sign_off: spec.unknown_devices_sign_off.clone(),
+                card_name: spec.card_name.clone(),
             },
         },
         dests: plan
@@ -392,6 +416,7 @@ pub fn start(
         verify_time: Duration::ZERO,
         source_history,
         warnings: Vec::new(),
+        slow: Vec::new(),
     };
 
     // Destination roots (new, unless merging into an existing one, as
@@ -475,6 +500,7 @@ pub fn resume(
         verify_time: Duration::ZERO,
         source_history,
         warnings: Vec::new(),
+        slow: Vec::new(),
     };
     ctx.log("resume", "")?;
 
@@ -818,6 +844,7 @@ fn report(ctx: &Ctx, scan: &Scan, mut warnings: Vec<Warning>) -> JobReport {
         job_id: data.job.id.clone(),
         wrangle_version: env!("CARGO_PKG_VERSION").to_string(),
         source: data.job.source.clone(),
+        card_name: data.job.options.card_name.clone(),
         mode,
         algos: data.job.algos.clone(),
         outcome,

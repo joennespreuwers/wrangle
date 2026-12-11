@@ -18,6 +18,7 @@ pub mod naming;
 mod preflight;
 mod safe;
 mod scan;
+mod speed;
 mod verify;
 mod verify_folder;
 
@@ -25,6 +26,7 @@ pub use engine::{preview, resume, start, Preview};
 pub use preflight::{PreflightError, Warning};
 pub use safe::SafeToFormat;
 pub use scan::{ScanEntry, DEFAULT_IGNORE};
+pub use speed::SlowDrive;
 pub use verify_folder::{verify_folder, verify_folder_until, FolderVerifyReport};
 
 use serde::{Deserialize, Serialize};
@@ -114,8 +116,11 @@ impl std::str::FromStr for ExistingFolder {
 pub struct JobSpec {
     /// The folder to offload (e.g. a mounted card `/Volumes/A001`).
     pub source: PathBuf,
-    /// Parent folders; the source is copied into `<dest>/<source name>/`.
+    /// Parent folders; the source is copied into `<dest>/<card name>/`.
     pub destinations: Vec<PathBuf>,
+    /// Name of the card folder on every destination. `None`: the source
+    /// folder's own name, which for many cards says nothing (`Untitled`).
+    pub card_name: Option<String>,
     pub mode: VerifyMode,
     /// Hash algorithms computed from the copy stream. The first one is used
     /// for verification; the others are recorded (MHL, reports). If the
@@ -161,6 +166,7 @@ impl JobSpec {
         JobSpec {
             source: source.into(),
             destinations,
+            card_name: None,
             mode: VerifyMode::SourceDest,
             algos: vec![HashAlgo::Xxh64],
             min_copies: 2,
@@ -187,6 +193,8 @@ pub struct RunOptions {
     /// Id for a new job ([`start`]). `None`: a fresh one is generated. The
     /// daemon sets it so clients know the id before scan and preflight.
     pub job_id: Option<String>,
+    /// When to warn that a drive has become very slow.
+    pub slow_drive: SlowDrive,
 }
 
 impl Default for RunOptions {
@@ -196,6 +204,7 @@ impl Default for RunOptions {
             control: JobControl::new(),
             retry_backoff: Duration::from_millis(500),
             job_id: None,
+            slow_drive: SlowDrive::default(),
         }
     }
 }
@@ -423,6 +432,10 @@ pub struct JobReport {
     pub job_id: String,
     pub wrangle_version: String,
     pub source: PathBuf,
+    /// The card folder's name, when it was given instead of taken from the
+    /// source.
+    #[serde(default)]
+    pub card_name: Option<String>,
     pub mode: VerifyMode,
     pub algos: Vec<HashAlgo>,
     pub outcome: Outcome,

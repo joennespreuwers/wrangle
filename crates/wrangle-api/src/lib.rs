@@ -29,7 +29,7 @@ use serde_json::Value;
 
 /// The API version this crate implements. Frozen at 1.0.0; afterwards only
 /// additive changes (minor) or fixes (patch).
-pub const API_VERSION: &str = "1.0.0";
+pub const API_VERSION: &str = "1.1.0";
 
 /// The major version of an `x.y.z` string.
 pub fn major(version: &str) -> Option<u64> {
@@ -185,6 +185,9 @@ methods! {
     /// Re-check a folder against its ASC MHL history, uncached.
     VERIFY_START = "verify.start" (VerifyParams) -> VerifyStarted;
     VERIFY_GET = "verify.get" (VerifyRef) -> VerifyTask;
+    /// Stop a running verification; it ends in state `cancelled`, without a
+    /// verdict. Since 1.1.
+    VERIFY_CANCEL = "verify.cancel" (VerifyRef) -> Empty;
     /// Find a clip in every job ever run.
     CATALOG_SEARCH = "catalog.search" (SearchParams) -> Vec<CatalogueHit>;
 }

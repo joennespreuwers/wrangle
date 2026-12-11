@@ -3,7 +3,7 @@
   "$id": "https://github.com/joennespreuwers/wrangle/blob/main/api/wrangle-api.schema.json",
   "title": "Wrangle daemon API",
   "description": "JSON-RPC 2.0, one JSON object per line, over a local socket. Generated from the wrangle-api crate; do not edit.",
-  "x-api-version": "1.0.0",
+  "x-api-version": "1.1.0",
   "x-methods": [
     {
       "name": "api.hello",
@@ -225,6 +225,16 @@
       },
       "result": {
         "$ref": "#/$defs/VerifyTask"
+      }
+    },
+    {
+      "name": "verify.cancel",
+      "description": "Stop a running verification; it ends in state `cancelled`, without a verdict. Since 1.1.",
+      "params": {
+        "$ref": "#/$defs/VerifyRef"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
       }
     },
     {
@@ -1117,7 +1127,7 @@
             "exit_code": {
               "type": "integer",
               "format": "int32",
-              "description": "0 matches, 1 error, 3 mismatch."
+              "description": "0 matches, 1 error, 3 mismatch, 5 cancelled."
             }
           },
           "required": [
@@ -1535,6 +1545,14 @@
         "source": {
           "type": "string"
         },
+        "card_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The card folder's name, when it was given instead of taken from the\nsource.",
+          "default": null
+        },
         "mode": {
           "$ref": "#/$defs/VerifyMode"
         },
@@ -1727,6 +1745,14 @@
           },
           "description": "Destinations, after the preset's own.",
           "default": []
+        },
+        "card_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Name of the card folder on every destination, e.g. `A001` for a card\nthat mounts as `Untitled`. Also the card's label for the preset's\nrules and the `{reel}` and `{card_label}` tokens. Default: the source\nfolder's name. Since 1.1.",
+          "default": null
         },
         "preset": {
           "anyOf": [
@@ -2770,6 +2796,11 @@
           "type": "string",
           "const": "error",
           "description": "The history could not be read at all."
+        },
+        {
+          "type": "string",
+          "const": "cancelled",
+          "description": "Stopped by `verify.cancel`: no verdict. Since 1.1."
         }
       ]
     },
@@ -2795,7 +2826,7 @@
             "string",
             "null"
           ],
-          "description": "When the history could not be read."
+          "description": "Why there is no result: the history could not be read, or the task\nwas stopped."
         },
         "result": {
           "anyOf": [
@@ -3025,6 +3056,50 @@
             "reason"
           ],
           "description": "An MHL could not be written on a destination."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "slow_drive"
+            },
+            "destination": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0,
+              "description": "`null`: the source."
+            },
+            "path": {
+              "type": "string"
+            },
+            "stage": {
+              "$ref": "#/$defs/Stage"
+            },
+            "bytes_per_sec": {
+              "type": "number",
+              "format": "double",
+              "description": "Over the last stretch. 0: nothing moved at all."
+            },
+            "usual_bytes_per_sec": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double",
+              "description": "Its speed earlier in this stage, when that was clearly higher."
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "stage",
+            "bytes_per_sec"
+          ],
+          "description": "A drive became very slow, or stopped responding, during the job.\nRaised at most once per drive and run. Since 1.1."
         },
         {
           "type": "object",

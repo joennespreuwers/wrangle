@@ -28,7 +28,7 @@ use wrangle_core::io::{Io, ReadFile, RealIo, WriteFile};
 use wrangle_core::journal::Journal;
 use wrangle_core::{
     verify_folder, DestStatus, DestinationState, Event, JobReport, JobSpec, Outcome, RunOptions,
-    VerifyMode, Warning,
+    SlowDrive, VerifyMode, Warning,
 };
 use wrangle_hash::HashAlgo;
 use wrangle_io::{AlignedBuf, CacheBypass, DeviceSet, PhysicalDevice, SyncMethod};
@@ -171,6 +171,8 @@ struct Device {
     full_at: Mutex<Option<u64>>,
     /// Device disappears once this many bytes have moved.
     vanish_at: Mutex<Option<u64>>,
+    /// Every transfer takes this long once so many bytes have moved.
+    slow: Mutex<Option<(u64, Duration)>>,
     full: AtomicBool,
     vanished: AtomicBool,
 }
@@ -201,6 +203,10 @@ impl Device {
             }
         }
         self.bytes.store(after, Ordering::SeqCst);
+        let slow = *self.slow.lock().unwrap();
+        if let Some((_, delay)) = slow.filter(|(at, _)| after > *at) {
+            std::thread::sleep(delay);
+        }
         Ok(())
     }
     fn check(&self) -> io::Result<()> {
@@ -269,6 +275,10 @@ impl FaultIo {
     }
     fn vanish_at(self: &Arc<Self>, dev: &str, at: u64) -> Arc<Self> {
         *self.device(dev).vanish_at.lock().unwrap() = Some(at);
+        Arc::clone(self)
+    }
+    fn slow_at(self: &Arc<Self>, dev: &str, at: u64, delay: Duration) -> Arc<Self> {
+        *self.device(dev).slow.lock().unwrap() = Some((at, delay));
         Arc::clone(self)
     }
     /// The faults that apply to this open of `p`.
@@ -1048,6 +1058,78 @@ fn inline_mode_never_claims_verified_or_safe() {
     let r = start(&f, &f.spec(VerifyMode::Inline), &io);
     assert_ne!(r.report.outcome, Outcome::Verified);
     assert!(!r.report.safe_to_format.safe);
+}
+
+// ---------------------------------------------------------------------------
+// A drive that becomes very slow: named in a warning, and nothing else.
+// ---------------------------------------------------------------------------
+
+/// Runs with one device slowing to 0.65 MB/s after `at` bytes. Returns the
+/// slow-drive warnings as (destination, stage).
+fn slow_run(dev: &str, at: u64) -> (Run, Vec<(Option<usize>, wrangle_core::Stage)>) {
+    let f = fixture();
+    let io = FaultIo::new(&f.base, vec![]).slow_at(dev, at, Duration::from_millis(100));
+    let mut o = opts(&io);
+    o.slow_drive = SlowDrive {
+        window: Duration::from_millis(400),
+        floor: 1e6,
+        min_file: 64 << 10,
+        ..SlowDrive::default()
+    };
+    let mut events = Vec::new();
+    let s = f.spec(VerifyMode::SourceDest);
+    let report =
+        wrangle_core::start(&s, &mut f.journal(), &o, &mut |e| events.push(e.clone())).unwrap();
+    let r = Run { report, events };
+    assert_invariant(&f, &r.report);
+    assert_eq!(r.report.outcome, Outcome::Verified, "slow is not wrong");
+    assert!(r.report.safe_to_format.safe);
+    let live = r
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Event::Warning {
+                    warning: Warning::SlowDrive { .. }
+                }
+            )
+        })
+        .count();
+    let v: Vec<_> = r
+        .report
+        .warnings
+        .iter()
+        .filter_map(|w| match w {
+            Warning::SlowDrive {
+                destination, stage, ..
+            } => Some((*destination, *stage)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(live, v.len(), "warned live and in the report");
+    (r, v)
+}
+
+#[test]
+fn a_destination_that_becomes_slow_while_copying_is_named_once() {
+    let (r, v) = slow_run(D1, 300_000);
+    assert_eq!(v, [(Some(0), wrangle_core::Stage::Copy)]);
+    let w = r.report.warnings.iter().map(|w| w.to_string());
+    assert!(w.clone().any(|w| w.contains(D1) && w.contains("slow")));
+}
+
+#[test]
+fn a_destination_that_becomes_slow_while_verifying_is_named() {
+    // The copy moves 1.3 MB.
+    let (_, v) = slow_run(D2, 1_400_000);
+    assert_eq!(v, [(Some(1), wrangle_core::Stage::Verify)]);
+}
+
+#[test]
+fn a_slow_source_is_named_and_not_the_drives_waiting_for_it() {
+    let (_, v) = slow_run(SRC, 300_000);
+    assert_eq!(v, [(None, wrangle_core::Stage::Copy)]);
 }
 
 // ---------------------------------------------------------------------------

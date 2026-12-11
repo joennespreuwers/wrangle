@@ -270,3 +270,25 @@ fn a_folder_where_the_card_has_a_file_is_refused() {
     );
     assert_eq!(created, 0);
 }
+
+#[test]
+fn a_named_card_lands_in_that_folder_and_merges_there_again() {
+    let f = fixture();
+    let mut j = Journal::in_memory().unwrap();
+    let mut s = spec(&f);
+    s.card_name = Some("A001".into());
+    let r = run(&f, &mut j, &s).0.unwrap();
+    assert_eq!(r.outcome, Outcome::Verified);
+    assert_eq!(r.card_name.as_deref(), Some("A001"));
+    for d in [&f.d1, &f.d2] {
+        assert!(!d.join("B001").exists());
+        assert_mhl_clean(&d.join("A001"));
+    }
+    let (again, created) = run(&f, &mut j, &s);
+    assert_eq!(again.unwrap().outcome, Outcome::Verified);
+    assert_eq!(created, 0, "found its own earlier copy");
+
+    s.card_name = Some("../A001".into());
+    let e = run(&f, &mut j, &s).0.unwrap_err();
+    assert!(e.to_string().contains("bad card name"), "{e}");
+}

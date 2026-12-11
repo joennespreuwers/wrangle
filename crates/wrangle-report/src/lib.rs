@@ -150,6 +150,9 @@ fn outcome_line(r: &JobReport) -> String {
 }
 
 fn card_name(r: &JobReport) -> String {
+    if let Some(n) = &r.card_name {
+        return n.clone();
+    }
     r.source
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

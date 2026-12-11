@@ -15,30 +15,55 @@ use wrangle_api::{
 };
 
 static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
-static CURRENT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static CURRENT: OnceLock<Mutex<Option<Task>>> = OnceLock::new();
+
+/// What Ctrl-C acts on.
+#[derive(Clone)]
+enum Task {
+    Job(String),
+    Verify(String),
+}
 
 /// Ctrl-C once: pause the job (it stays resumable). Twice: stop watching;
-/// the job is pausing in the daemon anyway.
-fn install_ctrlc(job_id: &str) {
+/// the job is pausing in the daemon anyway. A verification can't be paused,
+/// so Ctrl-C stops it.
+fn install_ctrlc(task: Task) {
     let cur = CURRENT.get_or_init(|| Mutex::new(None));
-    *cur.lock().expect("current job") = Some(job_id.to_string());
+    *cur.lock().expect("current job") = Some(task);
     let _ = ctrlc::set_handler(move || {
         if INTERRUPTS.fetch_add(1, Ordering::SeqCst) > 0 {
             std::process::exit(130);
         }
-        let id = CURRENT
+        let task = CURRENT
             .get()
             .and_then(|m| m.lock().ok().and_then(|g| g.clone()));
-        let Some(id) = id else { return };
-        eprintln!("\npausing at the next safe point… (Ctrl-C again to stop watching)");
+        let Some(task) = task else { return };
+        let verb = match &task {
+            Task::Job(_) => "pause",
+            Task::Verify(_) => "cancel",
+        };
+        match &task {
+            Task::Job(_) => {
+                eprintln!("\npausing at the next safe point… (Ctrl-C again to stop watching)")
+            }
+            Task::Verify(_) => {
+                eprintln!("\nstopping the verification… (Ctrl-C again to stop watching)")
+            }
+        }
         let ep = wrangle_api::endpoint::Endpoint::from_env();
         match Client::connect(&ep, conn::CLIENT) {
             Ok(mut c) => {
-                if let Err(e) = c.call::<_, Empty>(method::JOB_PAUSE, &JobRef { job_id: id }) {
-                    eprintln!("cannot pause: {e}");
+                let r = match task {
+                    Task::Job(id) => c.call::<_, Empty>(method::JOB_PAUSE, &JobRef { job_id: id }),
+                    Task::Verify(id) => {
+                        c.call::<_, Empty>(method::VERIFY_CANCEL, &VerifyRef { task_id: id })
+                    }
+                };
+                if let Err(e) = r {
+                    eprintln!("cannot {verb}: {e}");
                 }
             }
-            Err(e) => eprintln!("cannot pause: {e}"),
+            Err(e) => eprintln!("cannot {verb}: {e}"),
         }
     });
 }
@@ -122,7 +147,7 @@ pub fn resume(c: &mut Client, id: &str, detach: bool, json: bool) -> ExitCode {
 
 /// Renders events of `id` until it finishes, then prints the result.
 pub fn follow(c: &mut Client, id: &str, json: bool) -> ExitCode {
-    install_ctrlc(id);
+    install_ctrlc(Task::Job(id.to_string()));
     let mut r = Renderer::new(json);
     loop {
         match c.next_event(None) {
@@ -149,7 +174,7 @@ pub fn run_to_end(c: &mut Client, req: &OffloadRequest, json: bool) -> Result<Jo
     subscribe_jobs(c, None, None).map_err(|e| e.to_string())?;
     let started: Started = c.call(method::JOB_START, req).map_err(|e| e.to_string())?;
     let id = started.job_id;
-    install_ctrlc(&id);
+    install_ctrlc(Task::Job(id.clone()));
     let mut r = Renderer::new(json);
     loop {
         match c.next_event(None) {
@@ -318,6 +343,29 @@ pub fn control(c: &mut Client, m: &str, id: &str, json: bool) -> ExitCode {
     }
 }
 
+/// `wrangle cancel <verify task>`.
+pub fn cancel_verify(c: &mut Client, id: &str, json: bool) -> ExitCode {
+    match c.call::<_, Empty>(
+        method::VERIFY_CANCEL,
+        &VerifyRef {
+            task_id: id.to_string(),
+        },
+    ) {
+        Ok(_) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "task_id": id, "outcome": "cancelling" })
+                );
+            } else {
+                println!("cancelling {id}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => conn::fail(&e.to_string(), json),
+    }
+}
+
 /// Follows a verify task to the end and returns its final state.
 pub fn verify_task(c: &mut Client, task: &str, json: bool) -> Result<VerifyTask, ClientError> {
     let _: Subscribed = c.call(
@@ -328,6 +376,7 @@ pub fn verify_task(c: &mut Client, task: &str, json: bool) -> Result<VerifyTask,
             since_seq: Some(0),
         },
     )?;
+    install_ctrlc(Task::Verify(task.to_string()));
     let tty = std::io::stderr().is_terminal() && !json;
     loop {
         match c.next_event(None)? {

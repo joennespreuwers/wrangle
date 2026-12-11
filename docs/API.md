@@ -1,6 +1,6 @@
 # The Wrangle daemon API
 
-**Version 1.0.0, frozen.** Offloads run in the Wrangle daemon, `wrangled`.
+**Version 1.1.0.** Frozen since 1.0.0: it only grows. Offloads run in the Wrangle daemon, `wrangled`.
 The `wrangle` CLI and the macOS app are both clients of this API, and so can
 your own scripts and tools. Anything a client can do, it does through this
 API.
@@ -29,6 +29,16 @@ So clients **must**:
 - ignore event types they don't know (the Swift types decode them as
   `.unrecognized`);
 - accept enum values they don't know.
+
+### Versions
+
+`api.hello` returns the daemon's API version. A method the daemon doesn't
+have yet fails with `METHOD_NOT_FOUND` (-32601).
+
+| Version | Wrangle | Added |
+|---|---|---|
+| 1.0.0 | 0.2.0 | The first frozen version. |
+| 1.1.0 | 0.3.0 | `verify.cancel` and the verify state `cancelled`; `card_name` in `OffloadRequest` and `JobReport`; the `slow_drive` warning; the refusal `bad_card_name`. |
 
 ## Connecting
 
@@ -67,7 +77,7 @@ The first call on every connection must be `api.hello`:
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"api.hello","params":{"client":"my-tool 0.3","api_version":"1.0.0"}}
-{"jsonrpc":"2.0","id":1,"result":{"api_version":"1.0.0","daemon_version":"0.2.0","pid":4242,"data_dir":"/Users/me/Library/Application Support/Wrangle"}}
+{"jsonrpc":"2.0","id":1,"result":{"api_version":"1.1.0","daemon_version":"0.3.0","pid":4242,"data_dir":"/Users/me/Library/Application Support/Wrangle"}}
 ```
 
 The call fails with `VERSION_MISMATCH` (-32003) when the major versions
@@ -99,6 +109,7 @@ differ. Any other method called before the handshake also fails with
 | `preset.delete` | PresetName | Empty | |
 | `verify.start` | VerifyParams | VerifyStarted | Re-check a folder against its ASC MHL history, uncached. |
 | `verify.get` | VerifyRef | VerifyTask | |
+| `verify.cancel` | VerifyRef | Empty | Stop a running verification. It ends in state `cancelled`, without a verdict. Since 1.1. |
 | `catalog.search` | SearchParams | [CatalogueHit] | Find a clip in every job ever run. |
 
 `Empty` is `{}`. You can also leave `params` out.
@@ -109,6 +120,9 @@ differ. Any other method called before the handshake also fails with
 
 - `source`
 - `destinations`: paths, or `{volume, uuid, path}` drive references
+- `card_name`: the card folder's name on the destinations, for a card that
+  mounts as `Untitled`. It is also the label for the preset's card rules and
+  the `{reel}` and `{card_label}` tokens. Since 1.1.
 - `preset`: `{"name": …}` for a saved preset, or `{"inline": {…}}`
 - `path`, `tokens`, `date`, `mode`, `hash`, `copies`, `legacy_mhl`,
   `existing`, `unknown_devices_sign_off`, `reports`, `chunk_mib`
@@ -145,11 +159,11 @@ After `subscribe`, the daemon sends notifications:
 | `job.progress` | About 10 per second: stage, done and total bytes, bytes/s, ETA. `limiting_stage` is reserved and always `null` in 1.0. |
 | `job.retry`, `file.failed` | Per file. |
 | `destination.unavailable` | A destination dropped out. The others continue. |
-| `preflight.warning` | |
+| `preflight.warning` | A warning. Most come from preflight, but some come later: `slow_drive` (since 1.1) arrives while copying or verifying, when a drive becomes very slow or stops responding. |
 | `card.safe`, `card.not_safe` | The verdict at the end of a run, with the reasons. |
 | `job.finished` | The run is over: final state, outcome, and the CLI's exit code. Then call `job.get` for the report. |
 | `volume.mounted`, `volume.unmounted` | |
-| `verify.progress`, `verify.done` | |
+| `verify.progress`, `verify.done` | `verify.done` carries the final state and the CLI's exit code. |
 
 ### Reconnecting without missing anything
 
@@ -179,7 +193,7 @@ The standard JSON-RPC codes, plus:
 | Code | Name | When |
 |---|---|---|
 | -32001 | `NOT_FOUND` | Unknown job, task, card or preset. |
-| -32002 | `BAD_REQUEST` | The request can't be run as given: relative path, bad token, unknown preset, invalid template. |
+| -32002 | `BAD_REQUEST` | The request can't be run as given: relative path, bad token, unknown preset, bad card name, invalid template. Also cancelling something that already finished. |
 | -32003 | `VERSION_MISMATCH` | Different API major version. |
 | -32004 | `BUSY` | The source is already in an active job, the job is already running (`job.resume`), jobs are running (`daemon.shutdown` without `force`), or the daemon is shutting down. |
 | -32005 | `CANNOT_RESUME` | The job was cancelled. |

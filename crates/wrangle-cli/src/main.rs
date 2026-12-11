@@ -8,7 +8,9 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use wrangle_api::endpoint::absolute;
-use wrangle_api::{method, Empty, JobInfo, ListParams, VerifyParams, VerifyResult, VerifyStarted};
+use wrangle_api::{
+    method, Empty, JobInfo, ListParams, VerifyParams, VerifyResult, VerifyStarted, VerifyState,
+};
 
 mod bench;
 mod conn;
@@ -46,9 +48,9 @@ struct Cli {
 enum Cmd {
     /// Copy a card (or any folder) to one or more destinations and verify.
     ///
-    /// The source is copied into `<dest>/<path>/<source folder name>/` on
-    /// every destination, where `<path>` comes from `--path` (tokens) or the
-    /// preset. Press Ctrl-C once to pause (resumable), twice to stop
+    /// The source is copied into `<dest>/<path>/<card>/` on every
+    /// destination. `<path>` comes from `--path` (tokens) or the preset;
+    /// `<card>` is the source folder's name, or `--name`. Press Ctrl-C once to pause (resumable), twice to stop
     /// watching (the job pauses anyway).
     Offload(offload::OffloadArgs),
     /// Search every job ever run for a clip: which drives hold it, verified
@@ -79,10 +81,13 @@ enum Cmd {
     },
     /// Pause a running job at the next safe point (resumable).
     Pause { job_id: String },
-    /// Stop a running or paused job for good.
-    Cancel { job_id: String },
+    /// Stop a running or paused job for good, or a running verification.
+    Cancel {
+        /// A job id, or a verify task id (`wrangle daemon status` lists both).
+        job_id: String,
+    },
     /// Re-check a folder against its ASC MHL history, reading every file
-    /// uncached (e.g. a backup drive, months later).
+    /// uncached (e.g. a backup drive, months later). Ctrl-C stops it.
     Verify {
         /// The folder that contains `ascmhl/`.
         path: PathBuf,
@@ -116,6 +121,9 @@ fn main() -> ExitCode {
         Cmd::Resume { job_id, detach } => follow::resume(&mut c, &job_id, detach, cli.json),
         Cmd::Watch { job_id, raw } => follow::watch(&mut c, &job_id, raw, cli.json),
         Cmd::Pause { job_id } => follow::control(&mut c, method::JOB_PAUSE, &job_id, cli.json),
+        Cmd::Cancel { job_id } if job_id.starts_with("verify-") => {
+            follow::cancel_verify(&mut c, &job_id, cli.json)
+        }
         Cmd::Cancel { job_id } => follow::control(&mut c, method::JOB_CANCEL, &job_id, cli.json),
         Cmd::Find { query, limit } => find::find(&mut c, &query, limit, cli.json),
         Cmd::Bench(args) => bench::bench(&mut c, args, cli.json),
@@ -172,6 +180,17 @@ fn verify(c: &mut wrangle_api::client::Client, path: &std::path::Path, json: boo
         Ok(t) => t,
         Err(e) => return conn::fail(&e.to_string(), json),
     };
+    if task.state == VerifyState::Cancelled {
+        if json {
+            println!("{}", serde_json::json!({ "outcome": "cancelled" }));
+        } else {
+            println!(
+                "CANCELLED at file {}: no verdict. Run it again to check the whole folder.",
+                task.files_done
+            );
+        }
+        return ExitCode::from(5);
+    }
     let report: VerifyResult = match (task.result, task.error) {
         (Some(r), _) => r,
         (None, e) => {

@@ -117,16 +117,21 @@ pub fn resolve(
         Some(d) => naming::parse_date(d)?,
         None => naming::today(),
     };
-    let label = req
-        .source
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    if let Some(n) = &req.card_name {
+        naming::check_card_name(n)?;
+    }
+    // A card that mounts as "Untitled" is the card the user says it is.
+    let label = req.card_name.clone().unwrap_or_else(|| {
+        req.source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
     let camera = preset.camera_for(&label);
     if let Some(w) = preset.check_card_label(&label) {
         notes.push(w);
     }
-    let tokens = Tokens::for_card(&req.source, date, camera, &custom);
+    let tokens = Tokens::for_card(&req.source, &label, date, camera, &custom);
     let subfolders: Vec<PathBuf> = match &template {
         Some(t) if per_dest => resolved
             .iter()
@@ -137,6 +142,7 @@ pub fn resolve(
     };
 
     let mut spec = JobSpec::new(&req.source, dests);
+    spec.card_name = req.card_name.clone();
     spec.subfolder = subfolders[0].clone();
     if per_dest {
         spec.subfolders = subfolders;
@@ -352,6 +358,31 @@ mod tests {
         assert_eq!(b.formats, vec![Format::Csv]);
         assert_eq!(b.spec.tokens["preset"], "Feature");
         assert_eq!(b.spec.tokens["camera"], "A");
+    }
+
+    #[test]
+    fn a_card_name_is_the_label_for_rules_and_tokens() {
+        let mut r = req("/Volumes/Untitled");
+        r.destinations = vec![PresetDest::Path(abs("/tmp").into())];
+        r.path = Some("{camera}/{source_name}".into());
+        r.preset = Some(PresetRef::Inline(Preset {
+            card_pattern: Some(r"^A\d{3}$".into()),
+            camera_rules: vec![wrangle_core::naming::CameraRule {
+                pattern: "^A".into(),
+                camera: "CamA".into(),
+            }],
+            ..Default::default()
+        }));
+        r.card_name = Some("A001".into());
+        let b = resolve(&r, Path::new("/x"), &fake_volumes).unwrap();
+        assert_eq!(b.spec.card_name.as_deref(), Some("A001"));
+        assert_eq!(b.spec.subfolder, PathBuf::from("CamA/Untitled"));
+        assert_eq!(b.spec.tokens["reel"], "A001");
+        assert!(b.notes.is_empty(), "{:?}", b.notes);
+
+        r.card_name = Some("a/b".into());
+        let e = resolve(&r, Path::new("/x"), &fake_volumes).unwrap_err();
+        assert!(e.contains("bad card name"), "{e}");
     }
 
     #[test]

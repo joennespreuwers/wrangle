@@ -36,6 +36,8 @@ what is really on the media, writes ASC MHL, and tells you when the card is
   second independent read of the card (`--mode source+dest`, the default).
 - A bad copy is re-copied once, then reported as a suspect drive, cable or
   port.
+- Names the drive when one becomes very slow or stops responding mid-job,
+  instead of just crawling along.
 - `wrangle verify` re-checks a drive against its MHL at any time later.
 
 **ASC MHL**
@@ -76,6 +78,7 @@ what is really on the media, writes ASC MHL, and tells you when the card is
 
 **Naming, reports and catalogue**
 
+- `--name A001` names the card's folder when the card mounts as `Untitled`.
 - Folder naming with tokens
   (`{production}/{date:%Y%m%d}_Day{shootday:02}/{camera}`, `{dest_name}` for
   the drive's name) and TOML presets. `--dry-run` shows the final paths first.
@@ -101,12 +104,13 @@ what is really on the media, writes ASC MHL, and tells you when the card is
 
 ```bash
 wrangle offload /Volumes/A001 --dest /Volumes/SHUTTLE_1 --dest /Volumes/RAID_01
+wrangle offload /Volumes/Untitled --name A001 --dest /Volumes/RAID_01
 wrangle offload /Volumes/A001 --preset feature.toml --date 2026-12-03 --dry-run
 wrangle offload /Volumes/A001 --dest /Volumes/RAID_01 --detach   # start, return at once
 wrangle watch <job-id>           # follow a running job (or see how it ended)
 wrangle pause <job-id>           # or Ctrl-C while following it
 wrangle resume <job-id>          # after a pause, crash or unplugged drive
-wrangle verify /Volumes/RAID_01/Day03/A001   # re-check a drive against its MHL
+wrangle verify /Volumes/RAID_01/Day03/A001   # re-check a drive against its MHL (Ctrl-C stops it)
 wrangle find A003C012            # which drives hold this clip?
 wrangle status                   # recent jobs
 wrangle volumes                  # drive labels and UUIDs, for presets

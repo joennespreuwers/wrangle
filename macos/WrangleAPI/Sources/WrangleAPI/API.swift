@@ -6,7 +6,7 @@ import Foundation
 
 public enum WrangleAPI {
     /// The API version these types implement.
-    public static let version = "1.0.0"
+    public static let version = "1.1.0"
 }
 
 /// A daemon method with its parameter and result types.
@@ -55,6 +55,8 @@ public enum Methods {
     /// Re-check a folder against its ASC MHL history, uncached.
     public static let verifyStart = APIMethod<VerifyParams, VerifyStarted>("verify.start")
     public static let verifyGet = APIMethod<VerifyRef, VerifyTask>("verify.get")
+    /// Stop a running verification; it ends in state `cancelled`, without a verdict. Since 1.1.
+    public static let verifyCancel = APIMethod<VerifyRef, Empty>("verify.cancel")
     /// Find a clip in every job ever run.
     public static let catalogSearch = APIMethod<SearchParams, [CatalogueHit]>("catalog.search")
 }
@@ -1116,6 +1118,9 @@ public struct JobReport: Codable, Sendable, Equatable {
     public var jobId: String
     public var wrangleVersion: String
     public var source: String
+    /// The card folder's name, when it was given instead of taken from the
+    /// source.
+    public var cardName: String?
     public var mode: VerifyMode
     public var algos: [HashAlgo]
     public var outcome: Outcome
@@ -1144,10 +1149,11 @@ public struct JobReport: Codable, Sendable, Equatable {
     /// Times of this run (a resumed job only counts the resumed part).
     public var timings: Timings
 
-    public init(jobId: String, wrangleVersion: String, source: String, mode: VerifyMode, algos: [HashAlgo], outcome: Outcome, safeToFormat: SafeToFormat, sourceHistories: [String], createdUnix: Int64, finishedUnix: Int64, tokens: [String: String], reason: String? = nil, totalBytes: UInt64, files: [FileResult], destinations: [DestinationResult], ignored: [String], symlinks: [String], warnings: [Warning], cacheBypass: [CacheBypass], timings: Timings) {
+    public init(jobId: String, wrangleVersion: String, source: String, cardName: String? = nil, mode: VerifyMode, algos: [HashAlgo], outcome: Outcome, safeToFormat: SafeToFormat, sourceHistories: [String], createdUnix: Int64, finishedUnix: Int64, tokens: [String: String], reason: String? = nil, totalBytes: UInt64, files: [FileResult], destinations: [DestinationResult], ignored: [String], symlinks: [String], warnings: [Warning], cacheBypass: [CacheBypass], timings: Timings) {
         self.jobId = jobId
         self.wrangleVersion = wrangleVersion
         self.source = source
+        self.cardName = cardName
         self.mode = mode
         self.algos = algos
         self.outcome = outcome
@@ -1171,6 +1177,7 @@ public struct JobReport: Codable, Sendable, Equatable {
         case jobId = "job_id"
         case wrangleVersion = "wrangle_version"
         case source = "source"
+        case cardName = "card_name"
         case mode = "mode"
         case algos = "algos"
         case outcome = "outcome"
@@ -1195,6 +1202,7 @@ public struct JobReport: Codable, Sendable, Equatable {
         self.jobId = try c.decode(String.self, forKey: .jobId)
         self.wrangleVersion = try c.decode(String.self, forKey: .wrangleVersion)
         self.source = try c.decode(String.self, forKey: .source)
+        self.cardName = try c.decodeIfPresent(String.self, forKey: .cardName)
         self.mode = try c.decode(VerifyMode.self, forKey: .mode)
         self.algos = try c.decode([HashAlgo].self, forKey: .algos)
         self.outcome = try c.decode(Outcome.self, forKey: .outcome)
@@ -1299,6 +1307,11 @@ public struct OffloadRequest: Codable, Sendable, Equatable {
     public var source: String
     /// Destinations, after the preset's own.
     public var destinations: [PresetDest]
+    /// Name of the card folder on every destination, e.g. `A001` for a card
+    /// that mounts as `Untitled`. Also the card's label for the preset's
+    /// rules and the `{reel}` and `{card_label}` tokens. Default: the source
+    /// folder's name. Since 1.1.
+    public var cardName: String?
     public var preset: PresetRef?
     /// Folder template between each destination and the card, e.g.
     /// `{production}/{date:%Y%m%d}_Day{shootday:02}/{camera}`.
@@ -1321,9 +1334,10 @@ public struct OffloadRequest: Codable, Sendable, Equatable {
     /// I/O buffer size in MiB (1–256). Default 8.
     public var chunkMib: UInt32?
 
-    public init(source: String, destinations: [PresetDest] = [], preset: PresetRef? = nil, path: String? = nil, tokens: [String: String] = [:], date: String? = nil, mode: VerifyMode? = nil, hash: [HashAlgo]? = nil, copies: UInt32? = nil, legacyMhl: Bool = false, existing: ExistingFolder? = nil, unknownDevicesSignOff: String? = nil, reports: [ReportFormat]? = nil, chunkMib: UInt32? = nil) {
+    public init(source: String, destinations: [PresetDest] = [], cardName: String? = nil, preset: PresetRef? = nil, path: String? = nil, tokens: [String: String] = [:], date: String? = nil, mode: VerifyMode? = nil, hash: [HashAlgo]? = nil, copies: UInt32? = nil, legacyMhl: Bool = false, existing: ExistingFolder? = nil, unknownDevicesSignOff: String? = nil, reports: [ReportFormat]? = nil, chunkMib: UInt32? = nil) {
         self.source = source
         self.destinations = destinations
+        self.cardName = cardName
         self.preset = preset
         self.path = path
         self.tokens = tokens
@@ -1341,6 +1355,7 @@ public struct OffloadRequest: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case source = "source"
         case destinations = "destinations"
+        case cardName = "card_name"
         case preset = "preset"
         case path = "path"
         case tokens = "tokens"
@@ -1359,6 +1374,7 @@ public struct OffloadRequest: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.source = try c.decode(String.self, forKey: .source)
         self.destinations = try c.decodeIfPresent([PresetDest].self, forKey: .destinations) ?? []
+        self.cardName = try c.decodeIfPresent(String.self, forKey: .cardName)
         self.preset = try c.decodeIfPresent(PresetRef.self, forKey: .preset)
         self.path = try c.decodeIfPresent(String.self, forKey: .path)
         self.tokens = try c.decodeIfPresent([String: String].self, forKey: .tokens) ?? [:]
@@ -2439,6 +2455,8 @@ public enum VerifyState: Codable, Sendable, Hashable {
     case mismatch
     /// The history could not be read at all.
     case error
+    /// Stopped by `verify.cancel`: no verdict. Since 1.1.
+    case cancelled
     /// A value from a newer daemon.
     case unrecognized(String)
 
@@ -2448,6 +2466,7 @@ public enum VerifyState: Codable, Sendable, Hashable {
         case .ok: return "ok"
         case .mismatch: return "mismatch"
         case .error: return "error"
+        case .cancelled: return "cancelled"
         case .unrecognized(let v): return v
         }
     }
@@ -2458,6 +2477,7 @@ public enum VerifyState: Codable, Sendable, Hashable {
         case "ok": self = .ok
         case "mismatch": self = .mismatch
         case "error": self = .error
+        case "cancelled": self = .cancelled
         default: self = .unrecognized(rawValue)
         }
     }
@@ -2477,7 +2497,8 @@ public struct VerifyTask: Codable, Sendable, Equatable {
     public var path: String
     public var state: VerifyState
     public var filesDone: UInt64
-    /// When the history could not be read.
+    /// Why there is no result: the history could not be read, or the task
+    /// was stopped.
     public var error: String?
     public var result: VerifyResult?
 
@@ -2594,6 +2615,9 @@ public enum Warning: Codable, Sendable, Equatable {
     case alreadyOffloaded(WarningAlreadyOffloaded)
     /// An MHL could not be written on a destination.
     case mhlNotWritten(WarningMhlNotWritten)
+    /// A drive became very slow, or stopped responding, during the job.
+    /// Raised at most once per drive and run. Since 1.1.
+    case slowDrive(WarningSlowDrive)
     /// Symlinks on the source are not followed or copied.
     case symlinksSkipped(WarningSymlinksSkipped)
     /// Zero-byte files are often a camera fault (plan §5.2).
@@ -2616,6 +2640,7 @@ public enum Warning: Codable, Sendable, Equatable {
         case .missingFromHistory(_): return "missing_from_history"
         case .alreadyOffloaded(_): return "already_offloaded"
         case .mhlNotWritten(_): return "mhl_not_written"
+        case .slowDrive(_): return "slow_drive"
         case .symlinksSkipped(_): return "symlinks_skipped"
         case .zeroByteFiles(_): return "zero_byte_files"
         case .merging(_): return "merging"
@@ -2633,6 +2658,7 @@ public enum Warning: Codable, Sendable, Equatable {
         case "missing_from_history": self = .missingFromHistory(try WarningMissingFromHistory(from: decoder))
         case "already_offloaded": self = .alreadyOffloaded(try WarningAlreadyOffloaded(from: decoder))
         case "mhl_not_written": self = .mhlNotWritten(try WarningMhlNotWritten(from: decoder))
+        case "slow_drive": self = .slowDrive(try WarningSlowDrive(from: decoder))
         case "symlinks_skipped": self = .symlinksSkipped(try WarningSymlinksSkipped(from: decoder))
         case "zero_byte_files": self = .zeroByteFiles(try WarningZeroByteFiles(from: decoder))
         case "merging": self = .merging(try WarningMerging(from: decoder))
@@ -2649,6 +2675,7 @@ public enum Warning: Codable, Sendable, Equatable {
         case .missingFromHistory(let v): try v.encode(to: encoder)
         case .alreadyOffloaded(let v): try v.encode(to: encoder)
         case .mhlNotWritten(let v): try v.encode(to: encoder)
+        case .slowDrive(let v): try v.encode(to: encoder)
         case .symlinksSkipped(let v): try v.encode(to: encoder)
         case .zeroByteFiles(let v): try v.encode(to: encoder)
         case .merging(let v): try v.encode(to: encoder)
@@ -2981,7 +3008,7 @@ public struct EventPreflightWarning: Codable, Sendable, Equatable {
 public struct EventVerifyDone: Codable, Sendable, Equatable {
     public var taskId: String
     public var state: VerifyState
-    /// 0 matches, 1 error, 3 mismatch.
+    /// 0 matches, 1 error, 3 mismatch, 5 cancelled.
     public var exitCode: Int32
 
     public init(taskId: String, state: VerifyState, exitCode: Int32) {
@@ -3261,6 +3288,44 @@ public struct WarningSameDevice: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.destinations = try c.decode([String].self, forKey: .destinations)
+    }
+}
+
+/// A drive became very slow, or stopped responding, during the job.
+/// Raised at most once per drive and run. Since 1.1.
+public struct WarningSlowDrive: Codable, Sendable, Equatable {
+    /// `null`: the source.
+    public var destination: Int?
+    public var path: String
+    public var stage: Stage
+    /// Over the last stretch. 0: nothing moved at all.
+    public var bytesPerSec: Double
+    /// Its speed earlier in this stage, when that was clearly higher.
+    public var usualBytesPerSec: Double?
+
+    public init(destination: Int? = nil, path: String, stage: Stage, bytesPerSec: Double, usualBytesPerSec: Double? = nil) {
+        self.destination = destination
+        self.path = path
+        self.stage = stage
+        self.bytesPerSec = bytesPerSec
+        self.usualBytesPerSec = usualBytesPerSec
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case destination = "destination"
+        case path = "path"
+        case stage = "stage"
+        case bytesPerSec = "bytes_per_sec"
+        case usualBytesPerSec = "usual_bytes_per_sec"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.destination = try c.decodeIfPresent(Int.self, forKey: .destination)
+        self.path = try c.decode(String.self, forKey: .path)
+        self.stage = try c.decode(Stage.self, forKey: .stage)
+        self.bytesPerSec = try c.decode(Double.self, forKey: .bytesPerSec)
+        self.usualBytesPerSec = try c.decodeIfPresent(Double.self, forKey: .usualBytesPerSec)
     }
 }
 

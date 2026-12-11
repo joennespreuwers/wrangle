@@ -186,6 +186,9 @@ pub struct JobOptions {
     /// physical devices for SAFE TO FORMAT (initials). `None`: not signed.
     #[serde(default)]
     pub unknown_devices_sign_off: Option<String>,
+    /// The card folder's name, when not taken from the source.
+    #[serde(default)]
+    pub card_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]

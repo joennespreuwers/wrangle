@@ -529,18 +529,15 @@ fn verify_task_checks_a_folder_against_its_mhl() {
     d.wait();
 }
 
-#[test]
-fn forced_shutdown_stops_a_running_verify() {
-    let e = env();
-    let d = wrangled::start(config(&e)).unwrap();
+/// Offloads a card with one 400 MiB clip, so verifying it takes a while,
+/// and starts verifying the copy. `c` then gets the events of that task.
+fn start_big_verify(e: &Env, c: &mut Client) -> VerifyStarted {
     let src = card(&e.base, "F001", 1, 1_000);
     fs::write(src.join("CLIPS/BIG.MOV"), vec![7u8; 400 << 20]).unwrap();
     let dst = dests(&e.base);
-    let mut c = client(&e);
-    subscribe(&mut c, None, None);
-    let id = start(&mut c, &request(&src, &dst[..1]));
-    until_finished(&mut c, &id);
-
+    subscribe(c, None, None);
+    let id = start(c, &request(&src, &dst[..1]));
+    until_finished(c, &id);
     let v: VerifyStarted = c
         .call(
             method::VERIFY_START,
@@ -559,13 +556,11 @@ fn forced_shutdown_stops_a_running_verify() {
             },
         )
         .unwrap();
-    let refused = c
-        .call::<_, Empty>(method::DAEMON_SHUTDOWN, &ShutdownParams { force: false })
-        .unwrap_err();
-    assert!(matches!(refused, ClientError::Rpc(e) if e.code == code::BUSY));
-    let _: Empty = c
-        .call(method::DAEMON_SHUTDOWN, &ShutdownParams { force: true })
-        .unwrap();
+    v
+}
+
+/// How the verify task ended, from its `verify.done`.
+fn until_verified(c: &mut Client, task: &str) -> (VerifyState, i32) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(EventEnvelope {
@@ -578,13 +573,59 @@ fn forced_shutdown_stops_a_running_verify() {
             ..
         }) = c.next_event(Some(Duration::from_millis(200))).unwrap()
         {
-            assert_eq!(task_id, v.task_id);
-            // Not `Ok` (it did not finish) and not `Mismatch` (nothing is wrong).
-            assert_eq!((state, exit_code), (VerifyState::Error, 1));
-            break;
+            assert_eq!(task_id, task);
+            return (state, exit_code);
         }
         assert!(Instant::now() < deadline);
     }
+}
+
+#[test]
+fn a_verify_can_be_cancelled() {
+    let e = env();
+    let d = wrangled::start(config(&e)).unwrap();
+    let mut c = client(&e);
+    let v = start_big_verify(&e, &mut c);
+    let r = VerifyRef {
+        task_id: v.task_id.clone(),
+    };
+    let _: Empty = c.call(method::VERIFY_CANCEL, &r).unwrap();
+    assert_eq!(
+        until_verified(&mut c, &v.task_id),
+        (VerifyState::Cancelled, 5)
+    );
+    let t: VerifyTask = c.call(method::VERIFY_GET, &r).unwrap();
+    assert!(t.result.is_none(), "no verdict on a folder half read");
+    // Again: fine. One that doesn't exist: not found.
+    let _: Empty = c.call(method::VERIFY_CANCEL, &r).unwrap();
+    let no = VerifyRef {
+        task_id: "verify-0-0".into(),
+    };
+    let x = c.call::<_, Empty>(method::VERIFY_CANCEL, &no).unwrap_err();
+    assert!(matches!(x, ClientError::Rpc(x) if x.code == code::NOT_FOUND));
+    // The daemon is free again: a plain shutdown is accepted.
+    let _: Empty = c
+        .call(method::DAEMON_SHUTDOWN, &ShutdownParams { force: false })
+        .unwrap();
+    drop(c);
+    d.wait();
+}
+
+#[test]
+fn forced_shutdown_stops_a_running_verify() {
+    let e = env();
+    let d = wrangled::start(config(&e)).unwrap();
+    let mut c = client(&e);
+    let v = start_big_verify(&e, &mut c);
+    let refused = c
+        .call::<_, Empty>(method::DAEMON_SHUTDOWN, &ShutdownParams { force: false })
+        .unwrap_err();
+    assert!(matches!(refused, ClientError::Rpc(e) if e.code == code::BUSY));
+    let _: Empty = c
+        .call(method::DAEMON_SHUTDOWN, &ShutdownParams { force: true })
+        .unwrap();
+    // Not `Ok` (it did not finish) and not `Mismatch` (nothing is wrong).
+    assert_eq!(until_verified(&mut c, &v.task_id), (VerifyState::Error, 1));
     drop(c);
     d.wait();
 }

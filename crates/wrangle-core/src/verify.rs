@@ -9,6 +9,7 @@
 
 use crate::engine::Ctx;
 use crate::journal::{DestState, FdState};
+use crate::speed::Meter;
 use crate::{Event, JobError, Stage, Throttle, VerifyMode};
 use crossbeam_channel::unbounded;
 use std::io;
@@ -34,26 +35,30 @@ fn hash_file(
     buf: &mut AlignedBuf,
     done: &AtomicU64,
     stop: &AtomicBool,
+    meter: &Meter,
 ) -> Option<Outcome> {
     let mut r = match io.open_read(path) {
         Ok(r) => r,
         Err(e) => return Some(Err(e)),
     };
     let mut h = algo.hasher();
-    loop {
+    meter.begin_file(r.size());
+    let end = loop {
         if stop.load(Ordering::Relaxed) {
-            return None;
+            break None;
         }
-        match r.read_chunk(buf) {
-            Ok(0) => break,
+        let read = meter.chunk(|| r.read_chunk(buf), |x| *x.as_ref().unwrap_or(&0) as u64);
+        match read {
+            Ok(0) => break Some(Ok(())),
             Ok(n) => {
                 h.update(buf);
                 done.fetch_add(n as u64, Ordering::Relaxed);
             }
-            Err(e) => return Some(Err(e)),
+            Err(e) => break Some(Err(e)),
         }
-    }
-    Some(Ok((h.finish(), r.bypass())))
+    };
+    meter.end_file(matches!(end, Some(Ok(()))));
+    end.map(|x| x.map(|()| (h.finish(), r.bypass())))
 }
 
 pub(crate) fn verify_pass(ctx: &mut Ctx) -> Result<(), JobError> {
@@ -107,7 +112,10 @@ pub(crate) fn verify_pass(ctx: &mut Ctx) -> Result<(), JobError> {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = unbounded::<(Who, usize, Outcome)>();
     let mut handles = Vec::new();
+    let mut meters: Vec<(Who, Arc<Meter>)> = Vec::new();
     for (who, list) in lists {
+        let meter = Arc::new(Meter::new(ctx.opts.slow_drive.clone()));
+        meters.push((who, Arc::clone(&meter)));
         let (done, stop, tx) = (Arc::clone(&done), Arc::clone(&stop), tx.clone());
         let io = Arc::clone(&ctx.opts.io);
         let (algo, chunk, backoff) = (
@@ -130,7 +138,7 @@ pub(crate) fn verify_pass(ctx: &mut Ctx) -> Result<(), JobError> {
                         };
                         let mut res = None;
                         for a in 0..attempts {
-                            res = hash_file(&*io, &path, algo, &mut buf, &done, &stop);
+                            res = hash_file(&*io, &path, algo, &mut buf, &done, &stop, &meter);
                             match &res {
                                 Some(Err(_)) if a + 1 < attempts => {
                                     std::thread::sleep(backoff * 2u32.pow(a));
@@ -164,6 +172,9 @@ pub(crate) fn verify_pass(ctx: &mut Ctx) -> Result<(), JobError> {
             stop.store(true, Ordering::Relaxed);
         }
         if throttle.ready() {
+            for (who, m) in &meters {
+                ctx.check_speed(Stage::Verify, *who, m);
+            }
             ctx.emit(Event::Progress {
                 stage: Stage::Verify,
                 done_bytes: done.load(Ordering::Relaxed),

@@ -382,3 +382,16 @@ fn names_illegal_on_the_destination_are_refused_before_writing() {
     }
     assert!(!f.d1.join("A003").exists());
 }
+
+#[test]
+fn a_card_name_the_destination_cannot_store_is_blamed_on_the_name() {
+    let f = fixture();
+    let mut s = spec(&f);
+    s.card_name = Some("A001:B".into());
+    match run(&s, &opts(&f, false, Some(FsType::Exfat))) {
+        Err(JobError::Preflight(PreflightError::BadCardName(m))) => {
+            assert!(m.contains("A001:B") && m.contains("contains ':'"), "{m}");
+        }
+        other => panic!("expected BadCardName, got {other:?}"),
+    }
+}
