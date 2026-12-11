@@ -1028,6 +1028,13 @@ fn destination_unplugged_during_readback_is_lost() {
     );
     assert_eq!(r1.report.destinations[1].state, DestinationState::Lost);
     assert_not_safe(&r1);
+    let reasons = &r1.report.safe_to_format.reasons;
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.starts_with("destination 1 (") && r.contains(") dropped out: ")),
+        "{reasons:?}"
+    );
 
     io.device(D2).heal();
     let r2 = resume(&f, &r1.report.job_id, &io);

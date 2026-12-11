@@ -165,10 +165,14 @@ pub(crate) fn evaluate(
     for (d, row) in data.dests.iter().enumerate() {
         let name = format!("destination {d} ({})", row.root.display());
         if row.state != DestState::Active {
-            reasons.push(format!(
-                "{name} is {}",
-                row.reason.as_deref().unwrap_or("unavailable")
-            ));
+            let what = match row.state {
+                DestState::Full => "ran out of space",
+                _ => "dropped out",
+            };
+            reasons.push(match &row.reason {
+                Some(r) => format!("{name} {what}: {r}"),
+                None => format!("{name} {what}"),
+            });
             continue;
         }
         let verified = data

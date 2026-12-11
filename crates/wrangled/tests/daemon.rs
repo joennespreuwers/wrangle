@@ -528,3 +528,63 @@ fn verify_task_checks_a_folder_against_its_mhl() {
     d.stop(false);
     d.wait();
 }
+
+#[test]
+fn forced_shutdown_stops_a_running_verify() {
+    let e = env();
+    let d = wrangled::start(config(&e)).unwrap();
+    let src = card(&e.base, "F001", 1, 1_000);
+    fs::write(src.join("CLIPS/BIG.MOV"), vec![7u8; 400 << 20]).unwrap();
+    let dst = dests(&e.base);
+    let mut c = client(&e);
+    subscribe(&mut c, None, None);
+    let id = start(&mut c, &request(&src, &dst[..1]));
+    until_finished(&mut c, &id);
+
+    let v: VerifyStarted = c
+        .call(
+            method::VERIFY_START,
+            &VerifyParams {
+                path: dst[0].join("F001"),
+            },
+        )
+        .unwrap();
+    let _: Subscribed = c
+        .call(
+            method::SUBSCRIBE,
+            &SubscribeParams {
+                topics: vec![Topic::Verify],
+                job_id: Some(v.task_id.clone()),
+                since_seq: Some(0),
+            },
+        )
+        .unwrap();
+    let refused = c
+        .call::<_, Empty>(method::DAEMON_SHUTDOWN, &ShutdownParams { force: false })
+        .unwrap_err();
+    assert!(matches!(refused, ClientError::Rpc(e) if e.code == code::BUSY));
+    let _: Empty = c
+        .call(method::DAEMON_SHUTDOWN, &ShutdownParams { force: true })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(EventEnvelope {
+            event:
+                Event::VerifyDone {
+                    task_id,
+                    state,
+                    exit_code,
+                },
+            ..
+        }) = c.next_event(Some(Duration::from_millis(200))).unwrap()
+        {
+            assert_eq!(task_id, v.task_id);
+            // Not `Ok` (it did not finish) and not `Mismatch` (nothing is wrong).
+            assert_eq!((state, exit_code), (VerifyState::Error, 1));
+            break;
+        }
+        assert!(Instant::now() < deadline);
+    }
+    drop(c);
+    d.wait();
+}

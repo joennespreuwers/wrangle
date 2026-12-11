@@ -9,7 +9,8 @@ use std::sync::Arc;
 use wrangle_core::io::{Io, ReadFile, RealIo, WriteFile};
 use wrangle_core::journal::Journal;
 use wrangle_core::{
-    verify_folder, JobError, JobReport, JobSpec, Outcome, PreflightError, RunOptions, VerifyMode,
+    verify_folder, verify_folder_until, JobError, JobReport, JobSpec, Outcome, PreflightError,
+    RunOptions, VerifyMode,
 };
 use wrangle_hash::HashAlgo;
 use wrangle_io::{DeviceSet, FsType, PhysicalDevice};
@@ -325,6 +326,28 @@ fn verify_folder_catches_later_corruption() {
     assert!(!v.is_ok());
     assert_eq!(v.hash_mismatches.len(), 1);
     assert_eq!(v.hash_mismatches[0].path, CLIPS[1]);
+}
+
+#[test]
+fn a_stopped_verify_gives_up_inside_a_file_without_a_verdict() {
+    let f = fixture();
+    // Three 8 MiB reads, so the stop arrives in the middle of this file.
+    fs::write(f.src.join("0BIG.MOV"), vec![7u8; 24 << 20]).unwrap();
+    run(&spec(&f), &opts(&f, false, None)).unwrap();
+    let root = f.d1.join("A003");
+
+    let asked = std::cell::Cell::new(0);
+    let mut started = Vec::new();
+    let r = verify_folder_until(&root, |p| started.push(p.to_path_buf()), &|| {
+        asked.set(asked.get() + 1);
+        asked.get() > 2
+    })
+    .unwrap();
+    assert!(r.is_none(), "a stopped verify must not give a verdict");
+    assert_eq!(started, vec![root.join("0BIG.MOV")]);
+
+    let r = verify_folder_until(&root, |_| {}, &|| false).unwrap();
+    assert!(r.unwrap().is_ok());
 }
 
 #[test]

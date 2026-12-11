@@ -25,7 +25,7 @@ pub use engine::{preview, resume, start, Preview};
 pub use preflight::{PreflightError, Warning};
 pub use safe::SafeToFormat;
 pub use scan::{ScanEntry, DEFAULT_IGNORE};
-pub use verify_folder::{verify_folder, FolderVerifyReport};
+pub use verify_folder::{verify_folder, verify_folder_until, FolderVerifyReport};
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

@@ -16,8 +16,9 @@ use wrangle_api::{method, DaemonStatus, Empty, ShutdownParams};
 pub enum DaemonCmd {
     /// Is the daemon running? Version, data folder, active jobs.
     Status,
-    /// Stop the daemon. Refused while jobs run, unless --force (running
-    /// jobs are then paused, and stay resumable).
+    /// Stop the daemon. Refused while jobs or verifications run, unless
+    /// --force: jobs are then paused (and stay resumable), and
+    /// verifications stopped.
     Stop {
         #[arg(long)]
         force: bool,
@@ -112,7 +113,7 @@ fn stop(force: bool, json: bool) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(ClientError::Rpc(e)) if e.code == wrangle_api::code::BUSY => conn::fail(
-            &format!("{} (use --force to pause them and stop)", e.message),
+            &format!("{} (--force on the command line)", e.message),
             json,
         ),
         Err(e) => conn::fail(&e.to_string(), json),

@@ -80,7 +80,7 @@ differ. Any other method called before the handshake also fails with
 |---|---|---|---|
 | `api.hello` | HelloParams | Hello | Handshake; the first call on every connection. |
 | `daemon.status` | Empty | DaemonStatus | Daemon version, uptime, active jobs, clients. |
-| `daemon.shutdown` | ShutdownParams | Empty | Stop the daemon. Refused (`BUSY`) while jobs run, unless `force`: then running jobs are paused first. |
+| `daemon.shutdown` | ShutdownParams | Empty | Stop the daemon. Refused (`BUSY`) while jobs or verifications run, unless `force`: then jobs are paused and verifications stopped first. |
 | `subscribe` | SubscribeParams | Subscribed | Start receiving `event` notifications on this connection. |
 | `unsubscribe` | Empty | Empty | Stop receiving events. |
 | `job.plan` | OffloadRequest | Plan | Scan and preflight an offload without writing anything. |
@@ -193,7 +193,9 @@ refusal then arrives as `job.state: refused`. `job.plan` returns it in
 - **Jobs outlive clients.** A client that disconnects, crashes or is closed
   doesn't stop its job.
 - **Shutdown.** On SIGTERM, Ctrl-C or `daemon.shutdown {force: true}`, the
-  daemon pauses running jobs at a safe point. They stay resumable.
+  daemon pauses running jobs at a safe point. They stay resumable. Running
+  verifications are stopped (since 0.2.1): they end in state `error`,
+  without a verdict. Start them again later.
 - **Restart.** If the daemon dies mid-job, the job is marked paused
   ("interrupted") when the daemon next starts, and `job.resume` continues
   it.

@@ -14,7 +14,9 @@ use std::path::Path;
 /// Computes the hash of a file in a given format.
 ///
 /// Returns `Ok(None)` when the format is not supported; the verifier then
-/// tries the file's next recorded format.
+/// tries the file's next recorded format. An error is recorded for that file
+/// and the verification goes on, except [`io::ErrorKind::Interrupted`]: that
+/// ends the whole verification with [`Error::Io`] (a requested stop).
 pub type HashFn<'a> = dyn FnMut(&Path, &str) -> io::Result<Option<String>> + 'a;
 
 /// Options for [`verify`].
@@ -274,16 +276,22 @@ impl Ctx<'_, '_> {
                 continue;
             }
             seen.insert(rel.clone());
-            self.check_file(history, &path, &rel, prefix);
+            self.check_file(history, &path, &rel, prefix)?;
         }
         Ok(())
     }
 
-    fn check_file(&mut self, history: &History, path: &Path, rel: &str, prefix: &str) {
+    fn check_file(
+        &mut self,
+        history: &History,
+        path: &Path,
+        rel: &str,
+        prefix: &str,
+    ) -> Result<()> {
         let shown = join(prefix, rel);
         let Some(entry) = history.original_entry(rel) else {
             self.report.new_files.push(shown);
-            return;
+            return Ok(());
         };
         if let Some(expected) = entry.size {
             match fs::metadata(path) {
@@ -293,7 +301,7 @@ impl Ctx<'_, '_> {
                         expected,
                         actual: md.len(),
                     });
-                    return;
+                    return Ok(());
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -301,12 +309,12 @@ impl Ctx<'_, '_> {
                         path: shown,
                         message: e.to_string(),
                     });
-                    return;
+                    return Ok(());
                 }
             }
         }
         let Some(hasher) = self.hasher.as_mut() else {
-            return;
+            return Ok(());
         };
         let originals = entry
             .hashes
@@ -325,19 +333,21 @@ impl Ctx<'_, '_> {
                             actual,
                         });
                     }
-                    return;
+                    return Ok(());
                 }
                 Ok(None) => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(io_err(path)(e)),
                 Err(e) => {
                     self.report.read_errors.push(ReadError {
                         path: shown,
                         message: e.to_string(),
                     });
-                    return;
+                    return Ok(());
                 }
             }
         }
         self.report.unverifiable.push(shown);
+        Ok(())
     }
 }
 

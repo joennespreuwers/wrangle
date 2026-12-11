@@ -112,6 +112,8 @@ pub struct Daemon {
     verifies: Mutex<HashMap<String, Arc<Mutex<VerifyTask>>>>,
     clients: AtomicU32,
     stopping: AtomicBool,
+    /// A forced stop: running folder verifications give up.
+    stop_verifies: AtomicBool,
     last_active: Mutex<Instant>,
     /// Read/catalogue queries. Jobs use their own connections.
     db: Mutex<Journal>,
@@ -137,6 +139,7 @@ impl Daemon {
             verifies: Mutex::new(HashMap::new()),
             clients: AtomicU32::new(0),
             stopping: AtomicBool::new(false),
+            stop_verifies: AtomicBool::new(false),
             last_active: Mutex::new(Instant::now()),
             db: Mutex::new(db),
             power: Power::default(),
@@ -185,11 +188,13 @@ impl Daemon {
         self.power.set_busy(self.busy());
     }
 
-    /// Stops accepting new work. With `force`, running jobs are paused.
+    /// Stops accepting new work. With `force`, running jobs are paused and
+    /// running verifications stopped (they only read, and can be run again).
     /// The server stops once nothing runs.
     pub(crate) fn request_stop(&self, force: bool) {
         self.stopping.store(true, Ordering::SeqCst);
         if force {
+            self.stop_verifies.store(true, Ordering::SeqCst);
             for l in self.jobs.lock().expect("jobs").values() {
                 let mut st = l.st.lock().expect("job");
                 if active(st.state) {
@@ -922,7 +927,7 @@ impl Daemon {
     fn run_verify(self: Arc<Self>, id: String, path: PathBuf, task: Arc<Mutex<VerifyTask>>) {
         let mut n = 0u64;
         let mut last = Instant::now() - Duration::from_secs(1);
-        let res = wrangle_core::verify_folder(&path, |p| {
+        let on_file = |p: &Path| {
             n += 1;
             task.lock().expect("task").files_done = n;
             if last.elapsed() >= Duration::from_millis(100) {
@@ -933,11 +938,14 @@ impl Daemon {
                     current: p.display().to_string(),
                 });
             }
+        };
+        let res = wrangle_core::verify_folder_until(&path, on_file, &|| {
+            self.stop_verifies.load(Ordering::SeqCst)
         });
         let (state, code) = {
             let mut t = task.lock().expect("task");
             match res {
-                Ok(r) => {
+                Ok(Some(r)) => {
                     let ok = r.is_ok();
                     t.result = Some(VerifyResult {
                         ok,
@@ -990,6 +998,11 @@ impl Daemon {
                         VerifyState::Mismatch
                     };
                     (t.state, if ok { 0 } else { 3 })
+                }
+                Ok(None) => {
+                    t.error = Some("stopped before it finished: the daemon was shut down".into());
+                    t.state = VerifyState::Error;
+                    (VerifyState::Error, 1)
                 }
                 Err(e) => {
                     t.error = Some(e.to_string());
@@ -1062,7 +1075,8 @@ impl Handler for DaemonHandler {
                 if d.busy() && !s.force {
                     return Err(err(
                         code::BUSY,
-                        "jobs are running; pass force to pause them and shut down",
+                        "jobs or verifications are running; pass force to pause the jobs, \
+                         stop the verifications and shut down",
                     ));
                 }
                 d.request_stop(s.force);
