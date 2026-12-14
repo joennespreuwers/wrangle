@@ -33,6 +33,8 @@ use wrangle_io::{BufPool, PooledBuf, SyncMethod};
 
 const CHANNEL_DEPTH: usize = 4;
 const READ_ATTEMPTS: u32 = 3;
+/// Writes of one file to one destination before it counts as failed.
+const WRITE_ATTEMPTS: u32 = 2;
 /// While waiting for a drive, how often to check whether it is slow.
 const SPEED_CHECK: Duration = Duration::from_millis(500);
 
@@ -71,15 +73,76 @@ struct Pipeline {
     hasher: Option<Sender<Msg>>,
     res_rx: Receiver<(usize, usize, WriteResult)>,
     hash_rx: Receiver<(usize, Option<Vec<Digest>>)>,
-    handles: Vec<std::thread::JoinHandle<()>>,
+    /// Worker threads: the destination they write to, `None` for the hasher.
+    handles: Vec<(Option<usize>, std::thread::JoinHandle<()>)>,
     unavailable: Arc<Vec<AtomicBool>>,
     inflight: BTreeMap<usize, InFlight>,
     source_meter: Meter,
     /// Per destination.
     meters: Vec<Arc<Meter>>,
+    /// Per destination: given up on after a pause or cancel because it stopped
+    /// answering. Its thread is left to finish on its own, never joined, and
+    /// anything it still sends is ignored.
+    abandoned: Vec<bool>,
+    /// When a pause or cancel was first seen while waiting for the drives.
+    stop_seen: Option<Instant>,
 }
 
+/// How long a pause or cancel waits for a destination that doesn't answer
+/// before giving up on it for this run.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+
 impl Pipeline {
+    /// After a pause or cancel, true once the drives had `STOP_GRACE` to
+    /// answer.
+    fn stop_overdue(&mut self, ctx: &mut Ctx) -> bool {
+        if !ctx.check_control() {
+            return false;
+        }
+        self.stop_seen.get_or_insert_with(Instant::now).elapsed() >= STOP_GRACE
+    }
+
+    /// Gives up on destination `d` for this run: it stopped answering and a
+    /// pause or cancel can't wait for it. Its files in flight end as
+    /// "unavailable": nothing is claimed for them, and resume checks
+    /// whatever the stuck thread may still put there.
+    fn abandon(&mut self, d: usize) {
+        if self.abandoned[d] {
+            return;
+        }
+        self.abandoned[d] = true;
+        self.senders[d] = None;
+        self.unavailable[d].store(true, Ordering::SeqCst);
+        for f in self.inflight.values_mut() {
+            if f.targets.contains(&d) && !f.results.iter().any(|(x, _)| *x == d) {
+                f.results.push((
+                    d,
+                    WriteResult::Unavailable(
+                        DestState::Lost,
+                        "stopped responding; reconnect it and resume".into(),
+                    ),
+                ));
+            }
+        }
+    }
+
+    /// Gives up on every destination that still owes a result.
+    fn abandon_stuck(&mut self) {
+        let stuck: Vec<usize> = self
+            .inflight
+            .values()
+            .flat_map(|f| {
+                f.targets
+                    .iter()
+                    .copied()
+                    .filter(|d| !f.results.iter().any(|(x, _)| x == d))
+            })
+            .collect();
+        for d in stuck {
+            self.abandon(d);
+        }
+    }
+
     fn check_speeds(&self, ctx: &mut Ctx) {
         ctx.check_speed(Stage::Copy, None, &self.source_meter);
         for (d, m) in self.meters.iter().enumerate() {
@@ -184,14 +247,23 @@ pub(crate) fn copy_pass(ctx: &mut Ctx, dirs: &[PathBuf]) -> Result<(), JobError>
     // The last files may still be flushing: keep an eye on the drives.
     loop {
         absorb(ctx, &mut p, false)?;
-        if p.inflight.is_empty() || p.handles.iter().all(|h| h.is_finished()) {
+        let live = |(d, h): &(Option<usize>, std::thread::JoinHandle<()>)| {
+            !h.is_finished() && !d.is_some_and(|d| p.abandoned[d])
+        };
+        if p.inflight.is_empty() || !p.handles.iter().any(live) {
             break;
         }
         if !wait_one(&mut p, SPEED_CHECK) {
             p.check_speeds(ctx);
+            if p.stop_overdue(ctx) {
+                p.abandon_stuck();
+            }
         }
     }
-    for h in std::mem::take(&mut p.handles) {
+    for (d, h) in std::mem::take(&mut p.handles) {
+        if d.is_some_and(|d| p.abandoned[d]) {
+            continue; // stuck in a call to its drive: left to end on its own
+        }
         h.join().expect("copy worker panicked");
     }
     absorb(ctx, &mut p, true)?;
@@ -208,13 +280,23 @@ pub(crate) fn copy_pass(ctx: &mut Ctx, dirs: &[PathBuf]) -> Result<(), JobError>
         folders.insert(0, root.clone());
         for dir in folders.iter().rev() {
             if let Err(e) = ctx.opts.io.sync_dir(dir) {
+                use std::io::ErrorKind as K;
                 if !ctx.opts.io.is_present(&root) {
                     let reason = format!("lost while flushing folders: {e}");
                     ctx.dest_unavailable(d, DestState::Lost, reason)?;
+                } else if matches!(e.kind(), K::Unsupported | K::InvalidInput) {
+                    // Some file systems (network shares, some FUSE drivers)
+                    // can't flush a folder at all; the files themselves were
+                    // flushed, and a non-durable rename is caught on resume.
+                    ctx.log("dir_sync_unsupported", &format!("{}: {e}", dir.display()))?;
                 } else {
-                    // Not fatal: a non-durable rename is caught on resume
-                    // (`written` but missing → copied again).
-                    ctx.log("dir_sync_failed", &format!("{}: {e}", dir.display()))?;
+                    // The drive failed to make the new names durable: its
+                    // copies can't count until a resume checks them again.
+                    let reason = format!(
+                        "could not flush the folder {} ({e}); check the drive, then resume",
+                        dir.display()
+                    );
+                    ctx.dest_unavailable(d, DestState::Lost, reason)?;
                 }
                 break;
             }
@@ -343,15 +425,19 @@ fn needs_hash_only(ctx: &Ctx, idx: usize) -> bool {
             .any(|(d, fd)| fd.preexisting && fd.state == FdState::Written && ctx.dest_active(d))
 }
 
-fn send(ctx: &mut Ctx, p: &Pipeline, targets: &[usize], m: impl Fn() -> Msg) {
+fn send(ctx: &mut Ctx, p: &mut Pipeline, targets: &[usize], m: impl Fn() -> Msg) {
     for &d in targets {
-        if let Some(s) = &p.senders[d] {
+        if let Some(s) = p.senders[d].clone() {
             // A consumer only disconnects if its thread panicked; the join
             // surfaces that.
             let mut msg = m();
             while let Err(SendTimeoutError::Timeout(back)) = s.send_timeout(msg, SPEED_CHECK) {
                 msg = back;
                 p.check_speeds(ctx);
+                if p.stop_overdue(ctx) {
+                    p.abandon(d);
+                    break;
+                }
             }
         }
     }
@@ -398,6 +484,10 @@ fn unchanged(path: &Path, size: u64, mtime: SystemTime) -> bool {
 // ---------------------------------------------------------------------------
 
 fn take_result(p: &mut Pipeline, (idx, d, r): (usize, usize, WriteResult)) {
+    // A destination given up on may still answer late: ignored.
+    if p.abandoned[d] {
+        return;
+    }
     p.inflight
         .get_mut(&idx)
         .expect("result for an in-flight file")
@@ -447,6 +537,9 @@ fn absorb(ctx: &mut Ctx, p: &mut Pipeline, block: bool) -> Result<(), JobError> 
         }
         if !wait_one(p, SPEED_CHECK) {
             p.check_speeds(ctx);
+            if p.stop_overdue(ctx) {
+                p.abandon_stuck();
+            }
         }
     }
 }
@@ -460,6 +553,9 @@ fn absorb_until(ctx: &mut Ctx, p: &mut Pipeline, idx: usize) -> Result<(), JobEr
         }
         if !wait_one(p, SPEED_CHECK) {
             p.check_speeds(ctx);
+            if p.stop_overdue(ctx) {
+                p.abandon_stuck();
+            }
         }
     }
 }
@@ -528,13 +624,33 @@ fn settle(ctx: &mut Ctx, idx: usize, f: InFlight) -> Result<(), JobError> {
             WriteResult::Done(_) | WriteResult::Aborted => fd.state = FdState::Pending,
             WriteResult::Failed(reason) => {
                 fd.attempts += 1;
-                fd.state = FdState::Failed;
-                fd.error = Some(reason.clone());
-                ctx.emit(Event::FileFailed {
-                    path: path.clone(),
-                    destination: Some(d),
-                    reason,
-                });
+                // A one-off write, flush or rename error: write it again in
+                // the next round. Not when a file is now at the final path:
+                // that one is never replaced.
+                let root = &ctx.data.dests[d].root;
+                let occupied = root
+                    .join(&ctx.data.files[idx].rel)
+                    .symlink_metadata()
+                    .is_ok();
+                let fd = &mut ctx.data.files[idx].dests[d];
+                if fd.attempts < WRITE_ATTEMPTS && !occupied {
+                    fd.state = FdState::Pending;
+                    let attempt = fd.attempts;
+                    ctx.emit(Event::Retry {
+                        path: path.clone(),
+                        destination: Some(d),
+                        attempt,
+                        reason,
+                    });
+                } else {
+                    fd.state = FdState::Failed;
+                    fd.error = Some(reason.clone());
+                    ctx.emit(Event::FileFailed {
+                        path: path.clone(),
+                        destination: Some(d),
+                        reason,
+                    });
+                }
             }
             WriteResult::Unavailable(state, reason) => {
                 fd.state = FdState::Pending;
@@ -594,21 +710,23 @@ fn spawn(ctx: &Ctx) -> Pipeline {
             out: res_tx.clone(),
             meter: Arc::clone(meter),
         };
-        handles.push(
+        handles.push((
+            Some(d),
             std::thread::Builder::new()
                 .name(format!("writer-{d}"))
                 .spawn(move || w.run(rx))
                 .expect("spawn writer"),
-        );
+        ));
     }
     let (htx, hrx) = bounded::<Msg>(CHANNEL_DEPTH);
     let algos = ctx.data.job.algos.clone();
-    handles.push(
+    handles.push((
+        None,
         std::thread::Builder::new()
             .name("hasher".into())
             .spawn(move || hasher(&algos, hrx, hash_tx))
             .expect("spawn hasher"),
-    );
+    ));
     Pipeline {
         senders,
         hasher: Some(htx),
@@ -619,6 +737,8 @@ fn spawn(ctx: &Ctx) -> Pipeline {
         inflight: BTreeMap::new(),
         source_meter: Meter::new(policy.clone()),
         meters,
+        abandoned: vec![false; n_dest],
+        stop_seen: None,
     }
 }
 
@@ -653,10 +773,38 @@ fn hasher(algos: &[HashAlgo], rx: Receiver<Msg>, out: Sender<(usize, Option<Vec<
     }
 }
 
+/// The temp file a copy is written to before its rename, in the same folder:
+/// `.<name>.wrangle-part`, or `.<hash>.wrangle-part` (30 characters) when
+/// that would be longer than a name may be. Any name that passes preflight
+/// is then writable. The hash is XXH64 of the final name, so a resume finds
+/// the file again.
 pub(crate) fn temp_name(final_path: &Path) -> PathBuf {
-    let name = final_path.file_name().unwrap_or_default().to_string_lossy();
-    final_path.with_file_name(format!(".{name}.wrangle-part"))
+    let name = final_path.file_name().unwrap_or_default();
+    final_path.with_file_name(temp_file_name(name))
 }
+
+fn temp_file_name(name: &std::ffi::OsStr) -> String {
+    let plain = format!(".{}.wrangle-part", name.to_string_lossy());
+    if plain.len() <= 255 && plain.encode_utf16().count() <= 255 {
+        plain
+    } else {
+        let h = wrangle_hash::HashAlgo::Xxh64.digest(name.as_encoded_bytes());
+        format!(".{}.wrangle-part", h.hex())
+    }
+}
+
+/// How long the temp name of a file named `name` is, in `unit`s of `name`'s
+/// length `len`: the path check counts it.
+pub(crate) fn temp_len(len: usize) -> usize {
+    if len + TEMP_EXTRA <= 255 {
+        len + TEMP_EXTRA
+    } else {
+        30
+    }
+}
+
+/// `.` + `.wrangle-part`.
+const TEMP_EXTRA: usize = 14;
 
 struct Writer {
     d: usize,
@@ -733,6 +881,11 @@ impl Writer {
                 }
             }
         }
+        // Given up on mid-file (the channel closed without an End): the temp
+        // file is never renamed, and goes.
+        if let Some(c) = cur.filter(|c| c.created) {
+            let _ = std::fs::remove_file(&c.temp);
+        }
     }
 
     fn begin(&self, idx: usize) -> Current {
@@ -749,7 +902,7 @@ impl Writer {
             c.problem = Some(WriteResult::Aborted);
             return c;
         }
-        match self.io.create_new(&c.temp) {
+        match self.meter.call(|| self.io.create_new(&c.temp)) {
             Ok(f) => {
                 c.file = Some(f);
                 c.created = true;
@@ -777,7 +930,10 @@ impl Writer {
             Ok(m) => m,
             Err(e) => return self.classify("flush failed", e),
         };
-        match self.io.rename_noreplace(temp, final_path) {
+        match self
+            .meter
+            .call(|| self.io.rename_noreplace(temp, final_path))
+        {
             Ok(()) => WriteResult::Done(method),
             Err(e) => {
                 let what = format!("cannot rename into place {}", final_path.display());

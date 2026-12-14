@@ -3,9 +3,12 @@
 //!
 //! Allowed: new types, methods, optional fields, enum values, union
 //! variants; changed descriptions. Everything else is a break:
-//! a removed type, method, field, enum value or variant; a field that
-//! became required; a changed type, format or reference; another major
-//! version.
+//! a removed type, method, notification, error code, field, enum value or
+//! variant; a changed error code; a field that became required, or stopped
+//! being required (types are shared by params and results, and a client
+//! decodes a required result field as non-optional); a type that starts
+//! refusing unknown fields; a changed type, format or reference; another
+//! major version.
 
 use serde_json::{Map, Value};
 
@@ -23,7 +26,7 @@ pub fn check(old: &Value, new: &Value) -> Vec<String> {
     let nd = new["$defs"].as_object().unwrap_or(&empty);
     for (name, o) in od {
         match nd.get(name) {
-            Some(n) => cmp(o, n, name, &mut errs),
+            Some(n) => cmp(o, n, name, &mut errs, (od, nd)),
             None => errs.push(format!("type {name} was removed")),
         }
     }
@@ -44,15 +47,48 @@ pub fn check(old: &Value, new: &Value) -> Vec<String> {
                     &n["params"],
                     &format!("{name} params"),
                     &mut errs,
+                    (od, nd),
                 );
                 cmp(
                     &o["result"],
                     &n["result"],
                     &format!("{name} result"),
                     &mut errs,
+                    (od, nd),
                 );
             }
             None => errs.push(format!("method {name} was removed")),
+        }
+    }
+    let empty = Map::new();
+    let oc = old["x-error-codes"].as_object().unwrap_or(&empty);
+    let nc = new["x-error-codes"].as_object().unwrap_or(&empty);
+    for (name, o) in oc {
+        match nc.get(name) {
+            Some(n) if n == o => {}
+            Some(n) => errs.push(format!("error code {name} changed from {o} to {n}")),
+            None => errs.push(format!("error code {name} was removed")),
+        }
+    }
+    let notes = |v: &Value| -> Map<String, Value> {
+        v["x-notifications"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| Some((m["name"].as_str()?.to_string(), m.clone())))
+            .collect()
+    };
+    let (on, nn) = (notes(old), notes(new));
+    for (name, o) in &on {
+        match nn.get(name) {
+            Some(n) => cmp(
+                &o["params"],
+                &n["params"],
+                &format!("notification {name} params"),
+                &mut errs,
+                (od, nd),
+            ),
+            None => errs.push(format!("notification {name} was removed")),
         }
     }
     errs
@@ -84,7 +120,26 @@ fn variant_key(v: &Value) -> String {
     format!("type {}", v.get("type").cloned().unwrap_or(Value::Null))
 }
 
-fn cmp(o: &Value, n: &Value, at: &str, errs: &mut Vec<String>) {
+type Defs<'a> = (&'a Map<String, Value>, &'a Map<String, Value>);
+
+fn cmp(o: &Value, n: &Value, at: &str, errs: &mut Vec<String>, defs: Defs) {
+    // A field or parameter that now names another type: fine when that type
+    // accepts and gives everything the old one did.
+    if let (Some(or), Some(nr)) = (
+        o.get("$ref").and_then(Value::as_str),
+        n.get("$ref").and_then(Value::as_str),
+    ) {
+        let def = |r: &str, m: &Map<String, Value>| -> Option<Value> {
+            m.get(r.strip_prefix("#/$defs/")?).cloned()
+        };
+        if or != nr {
+            match (def(or, defs.0), def(nr, defs.1)) {
+                (Some(ot), Some(nt)) => cmp(&ot, &nt, &format!("{at}({or} -> {nr})"), errs, defs),
+                _ => errs.push(format!("{at}: $ref changed from {or:?} to {nr:?}")),
+            }
+            return;
+        }
+    }
     for k in ["$ref", "type", "format", "const"] {
         if o.get(k) != n.get(k) {
             errs.push(format!(
@@ -110,7 +165,7 @@ fn cmp(o: &Value, n: &Value, at: &str, errs: &mut Vec<String>) {
             .unwrap_or(&empty);
         for (k, ov) in op {
             match np.get(k) {
-                Some(nv) => cmp(ov, nv, &format!("{at}.{k}"), errs),
+                Some(nv) => cmp(ov, nv, &format!("{at}.{k}"), errs, defs),
                 None => errs.push(format!("{at}: field {k} was removed")),
             }
         }
@@ -124,16 +179,25 @@ fn cmp(o: &Value, n: &Value, at: &str, errs: &mut Vec<String>) {
                 })
                 .unwrap_or_default()
         };
-        let oreq = req(o);
-        for r in req(n) {
-            if !oreq.contains(&r) {
+        let (oreq, nreq) = (req(o), req(n));
+        for r in &nreq {
+            if !oreq.contains(r) {
                 errs.push(format!("{at}: field {r} is now required"));
             }
         }
+        for r in &oreq {
+            if !nreq.contains(r) && np.contains_key(r) {
+                errs.push(format!("{at}: field {r} is no longer required"));
+            }
+        }
+    }
+    let closed = |v: &Value| v.get("additionalProperties") == Some(&Value::Bool(false));
+    if closed(n) && !closed(o) {
+        errs.push(format!("{at}: unknown fields are now refused"));
     }
     for k in ["items", "additionalProperties"] {
         if let (Some(ov), Some(nv)) = (o.get(k), n.get(k)) {
-            cmp(ov, nv, &format!("{at}[{k}]"), errs);
+            cmp(ov, nv, &format!("{at}[{k}]"), errs, defs);
         }
     }
     for k in ["oneOf", "anyOf"] {
@@ -146,7 +210,7 @@ fn cmp(o: &Value, n: &Value, at: &str, errs: &mut Vec<String>) {
             for v in ov {
                 let key = variant_key(v);
                 match nv.iter().find(|x| variant_key(x) == key) {
-                    Some(x) => cmp(v, x, &format!("{at}<{key}>"), errs),
+                    Some(x) => cmp(v, x, &format!("{at}<{key}>"), errs, defs),
                     None => errs.push(format!("{at}: variant {key} was removed")),
                 }
             }
@@ -199,5 +263,124 @@ mod tests {
             e.iter().any(|x| x.contains("variant const b was removed")),
             "{e:?}"
         );
+    }
+
+    #[test]
+    fn a_parameter_type_that_only_grows_passes() {
+        let mut old = doc(json!({
+            "R": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+            "R2": {"type": "object", "properties": {"id": {"type": "string"}, "more": {"type": "string"}}, "required": ["id"]},
+            "R3": {"type": "object", "properties": {"other": {"type": "string"}}, "required": ["other"]}
+        }));
+        old["x-methods"] =
+            json!([{"name": "m", "params": {"$ref": "#/$defs/R"}, "result": {"type": "null"}}]);
+        let mut grows = old.clone();
+        grows["x-methods"][0]["params"] = json!({"$ref": "#/$defs/R2"});
+        assert!(check(&old, &grows).is_empty(), "{:?}", check(&old, &grows));
+        let mut other = old.clone();
+        other["x-methods"][0]["params"] = json!({"$ref": "#/$defs/R3"});
+        let e = check(&old, &other);
+        assert!(
+            e.iter().any(|x| x.contains("field id was removed")),
+            "{e:?}"
+        );
+    }
+
+    // ---------------------------------------------------------------
+    // Review (Jonas): mutations of the real schema that must each be
+    // reported as a break.
+    // ---------------------------------------------------------------
+
+    fn real() -> Value {
+        wrangle_api::schema()
+    }
+
+    fn method_mut<'a>(s: &'a mut Value, name: &str) -> &'a mut Value {
+        s["x-methods"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|m| m["name"] == name)
+            .unwrap()
+    }
+
+    #[test]
+    fn nested_optional_field_becoming_required_is_caught() {
+        let old = real();
+        let mut new = real();
+        // Progress is nested inside JobDetail / JobInfo / events.
+        new["$defs"]["Progress"]["required"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("limiting_stage"));
+        let e = check(&old, &new);
+        assert!(
+            e.iter()
+                .any(|x| x.contains("limiting_stage is now required")),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn removed_enum_value_is_caught() {
+        let old = real();
+        let mut new = real();
+        let js = &mut new["$defs"]["JobState"];
+        let removed = if let Some(a) = js.get_mut("enum").and_then(Value::as_array_mut) {
+            a.retain(|v| v != "pausing");
+            true
+        } else if let Some(a) = js.get_mut("oneOf").and_then(Value::as_array_mut) {
+            a.retain(|v| v.get("const") != Some(&json!("pausing")));
+            true
+        } else {
+            false
+        };
+        assert!(removed, "JobState shape changed: {js}");
+        assert!(!check(&old, &new).is_empty());
+    }
+
+    #[test]
+    fn changed_method_result_type_is_caught() {
+        let old = real();
+        let mut new = real();
+        method_mut(&mut new, "job.get")["result"] = json!({"$ref": "#/$defs/JobInfo"});
+        let e = check(&old, &new);
+        assert!(e.iter().any(|x| x.contains("job.get result")), "{e:?}");
+    }
+
+    #[test]
+    fn changed_error_code_is_a_break() {
+        let old = real();
+        let mut new = real();
+        new["x-error-codes"]["busy"] = json!(-32010);
+        assert!(!check(&old, &new).is_empty());
+    }
+
+    #[test]
+    fn changed_event_notification_is_a_break() {
+        let old = real();
+        let mut new = real();
+        new["x-notifications"][0]["name"] = json!("evt");
+        new["x-notifications"][0]["params"] = json!({"$ref": "#/$defs/JobInfo"});
+        assert!(!check(&old, &new).is_empty());
+    }
+
+    #[test]
+    fn result_field_no_longer_required_is_a_break() {
+        let old = real();
+        let mut new = real();
+        new["$defs"]["JobDetail"]["required"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|v| v != "notes");
+        assert!(!check(&old, &new).is_empty());
+    }
+
+    #[test]
+    fn params_starting_to_reject_unknown_fields_is_a_break() {
+        let old = real();
+        let mut new = real();
+        new["$defs"]["OffloadRequest"]["additionalProperties"] = json!(false);
+        assert!(!check(&old, &new).is_empty());
     }
 }

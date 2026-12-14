@@ -194,7 +194,7 @@ fn problems(r: &JobReport) -> Vec<(&'static str, String)> {
     for f in &r.files {
         for (d, x) in f.destinations.iter().enumerate() {
             if let DestStatus::Failed(e) = &x.status {
-                v.push(("FAILED", format!("{} [destination {d}]: {e}", f.path)));
+                v.push(("FAILED", format!("{} [destination {}]: {e}", f.path, d + 1)));
             }
         }
     }
@@ -203,7 +203,8 @@ fn problems(r: &JobReport) -> Vec<(&'static str, String)> {
             v.push((
                 "DEST",
                 format!(
-                    "destination {d} {}: {}",
+                    "destination {} {}: {}",
+                    d + 1,
                     x.root.display(),
                     x.reason.as_deref().unwrap_or("unavailable")
                 ),
@@ -465,6 +466,15 @@ fn device(d: &wrangle_io::PhysicalDevice) -> String {
 }
 
 fn csv_field(s: &str) -> String {
+    // A file named `=HYPERLINK(…)` must not become a formula when the CSV is
+    // opened in a spreadsheet: a leading `'` keeps it text.
+    if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        return csv_field_plain(&format!("'{s}"));
+    }
+    csv_field_plain(s)
+}
+
+fn csv_field_plain(s: &str) -> String {
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -589,8 +599,31 @@ pub fn write_all(
                 error: error.map(|e| e.to_string()),
             });
         }
+        move_earlier_runs(&dir, &r.job_id, &stem);
     }
     out
+}
+
+/// A resumed job writes new reports: the ones of its earlier runs (often
+/// PARTIAL) move to `earlier/`, so the folder shows one verdict per job.
+fn move_earlier_runs(dir: &Path, job_id: &str, stem: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let tag = format!("_{job_id}_");
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(n) = name.to_str() else { continue };
+        let ours = Format::ALL
+            .iter()
+            .any(|f| n.ends_with(&format!(".{}", f.ext())));
+        if ours && n.contains(&tag) && !n.starts_with(&format!("{stem}.")) {
+            let earlier = dir.join("earlier");
+            if std::fs::create_dir_all(&earlier).is_ok() {
+                let _ = std::fs::rename(e.path(), earlier.join(&name));
+            }
+        }
+    }
 }
 
 /// Temp file, flush, rename: a report is either complete or absent.
@@ -613,6 +646,13 @@ fn write_file(dir: &Path, path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_keeps_formulas_as_text() {
+        assert_eq!(csv_field("=HYPERLINK(\"x\")"), "\"'=HYPERLINK(\"\"x\"\")\"");
+        assert_eq!(csv_field("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_field("CLIPS/A001.MOV"), "CLIPS/A001.MOV");
+    }
 
     #[test]
     fn csv_quotes_fields() {

@@ -46,7 +46,7 @@ pub use c4::{c4_of_bytes, c4_of_file};
 pub use error::{Error, Result};
 pub use history::{
     locate_history, lookup_recorded_hashes, ChainIssue, Generation, GenerationWriter, History,
-    RecordedHash, ASCMHL_FOLDER, CHAIN_FILE,
+    RecordedHash, ASCMHL_FOLDER, CHAIN_FILE, MAX_MHL_FILE,
 };
 pub use ignore::IgnoreSpec;
 pub use model::{
@@ -56,8 +56,8 @@ pub use model::{
 };
 pub use parse::{parse_chain, parse_hashlist, parse_hashlist_from};
 pub use verify::{
-    verify, verify_structure, HashFn, HashMismatch, HistoryChainIssue, ReadError, ReferenceIssue,
-    SizeMismatch, VerifyOptions, VerifyReport,
+    verify, verify_multi, verify_structure, HashFn, HashMismatch, HistoryChainIssue, MultiHashFn,
+    ReadError, ReferenceIssue, SizeMismatch, VerifyOptions, VerifyReport,
 };
 pub use write::{write_chain, write_hashlist, write_hashlist_to, HashListWriter};
 

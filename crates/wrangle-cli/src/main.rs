@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use wrangle_api::endpoint::absolute;
 use wrangle_api::{
-    method, Empty, JobInfo, ListParams, VerifyParams, VerifyResult, VerifyStarted, VerifyState,
+    method, Empty, JobDetail, JobInfo, JobRef, ListParams, VerifyParams, VerifyResult,
+    VerifyStarted, VerifyState,
 };
 
 mod bench;
@@ -70,6 +71,15 @@ enum Cmd {
         /// Start it and return; follow it with `wrangle watch`.
         #[arg(long)]
         detach: bool,
+        /// The card is mounted at another path now (e.g. `/Volumes/NO NAME 1`).
+        /// It must still be the same card.
+        #[arg(long, value_name = "PATH")]
+        source: Option<PathBuf>,
+        /// A destination drive is mounted at another path now: its number
+        /// (from 1, as in messages) and the folder that holds the card
+        /// folder, e.g. `--dest 2=/Volumes/SHUTTLE_B`. Repeatable.
+        #[arg(long = "dest", value_name = "N=PATH", value_parser = parse_moved_dest)]
+        dests: Vec<(u32, PathBuf)>,
     },
     /// Follow a running job (or show how a finished one ended).
     Watch {
@@ -108,6 +118,13 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
+    // `wrangle status | head`: end quietly when the reader goes away,
+    // like other command-line tools, instead of panicking in println!.
+    #[cfg(unix)]
+    // SAFETY: setting a signal disposition before any thread starts.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     if let Cmd::Daemon { cmd } = cli.cmd {
         return daemon_cmd::run(cmd, cli.json);
@@ -118,7 +135,25 @@ fn main() -> ExitCode {
     };
     match cli.cmd {
         Cmd::Offload(args) => offload::offload(&mut c, args, cli.json),
-        Cmd::Resume { job_id, detach } => follow::resume(&mut c, &job_id, detach, cli.json),
+        Cmd::Resume {
+            job_id,
+            detach,
+            source,
+            dests,
+        } => {
+            let p = wrangle_api::ResumeParams {
+                job_id,
+                source: source.map(|s| s.to_string_lossy().into_owned()),
+                moved_destinations: dests
+                    .into_iter()
+                    .map(|(n, path)| wrangle_api::MovedDestination {
+                        destination: n - 1,
+                        path: path.to_string_lossy().into_owned(),
+                    })
+                    .collect(),
+            };
+            follow::resume(&mut c, p, detach, cli.json)
+        }
         Cmd::Watch { job_id, raw } => follow::watch(&mut c, &job_id, raw, cli.json),
         Cmd::Pause { job_id } => follow::control(&mut c, method::JOB_PAUSE, &job_id, cli.json),
         Cmd::Cancel { job_id } if job_id.starts_with("verify-") => {
@@ -132,6 +167,24 @@ fn main() -> ExitCode {
         Cmd::Volumes => volumes(&mut c, cli.json),
         Cmd::Daemon { .. } => unreachable!(),
     }
+}
+
+/// `N=PATH` for `resume --dest`: N counts from 1.
+fn parse_moved_dest(s: &str) -> Result<(u32, PathBuf), String> {
+    let (n, path) = s
+        .split_once('=')
+        .ok_or_else(|| format!("expected N=PATH (e.g. 2=/Volumes/SHUTTLE), got {s:?}"))?;
+    let n: u32 = n
+        .trim()
+        .parse()
+        .map_err(|_| format!("{n:?} is not a destination number"))?;
+    if n == 0 {
+        return Err("destinations are numbered from 1".into());
+    }
+    if path.is_empty() {
+        return Err("the path is empty".into());
+    }
+    Ok((n, PathBuf::from(path)))
 }
 
 fn volumes(c: &mut wrangle_api::client::Client, json: bool) -> ExitCode {
@@ -226,21 +279,49 @@ fn status(c: &mut wrangle_api::client::Client, limit: usize, json: bool) -> Exit
         Ok(j) => j,
         Err(e) => return conn::fail(&format!("cannot list jobs: {e}"), json),
     };
+    // "verified" alone is not the verdict: the card is safe to format only
+    // when the copies count (distinct drives, enough of them).
+    let safe: Vec<Option<bool>> = jobs
+        .iter()
+        .map(|j| {
+            if j.state != wrangle_api::JobState::Finished {
+                return None;
+            }
+            let d: JobDetail = c
+                .call(
+                    method::JOB_GET,
+                    &JobRef {
+                        job_id: j.job_id.clone(),
+                    },
+                )
+                .ok()?;
+            Some(d.report?.safe_to_format.safe)
+        })
+        .collect();
     if json {
-        println!("{}", serde_json::to_string_pretty(&jobs).expect("json"));
+        let mut v = serde_json::to_value(&jobs).expect("json");
+        for (j, s) in v.as_array_mut().into_iter().flatten().zip(&safe) {
+            j["safe_to_format"] = serde_json::json!(s);
+        }
+        println!("{}", serde_json::to_string_pretty(&v).expect("json"));
         return ExitCode::SUCCESS;
     }
     if jobs.is_empty() {
         println!("no jobs yet");
     }
-    for j in jobs {
+    for (j, safe) in jobs.into_iter().zip(safe) {
         let state = serde_json::to_value(j.state)
             .ok()
             .and_then(|v| v.as_str().map(String::from))
             .unwrap_or_default();
         let outcome = match (j.state, j.outcome) {
             (wrangle_api::JobState::Finished, Some(o)) => {
-                format!("  {}", format!("{o:?}").to_lowercase())
+                let verdict = match safe {
+                    Some(true) => ", SAFE TO FORMAT",
+                    Some(false) => ", NOT SAFE TO FORMAT",
+                    None => "",
+                };
+                format!("  {}{verdict}", format!("{o:?}").to_lowercase())
             }
             _ => String::new(),
         };

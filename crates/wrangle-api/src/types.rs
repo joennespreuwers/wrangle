@@ -405,6 +405,29 @@ pub struct JobRef {
     pub job_id: String,
 }
 
+/// Parameters of `job.resume` (API 1.2): a job id, plus where the card or
+/// drives are mounted now when they moved since the job ran.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ResumeParams {
+    pub job_id: String,
+    /// The card's mount path now, when it came back at another path
+    /// (`/Volumes/NO NAME 1`). It must still be the same card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Destination drives that are mounted at another path now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_destinations: Vec<MovedDestination>,
+}
+
+/// A destination drive at a new path.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MovedDestination {
+    /// Index of the destination in the job, from 0 (as in events).
+    pub destination: u32,
+    /// The folder that holds the card folder now (as given to `offload -d`).
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ListParams {
     /// Default 20.

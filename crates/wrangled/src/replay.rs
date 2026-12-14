@@ -9,13 +9,15 @@
 
 use crate::server::{self, params, result, Conn, Handler};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wrangle_api::endpoint::Endpoint;
 use wrangle_api::{
     code, method, DaemonStatus, EventEnvelope, Hello, HelloParams, JobDetail, JobInfo, JobRef,
-    Notification, RpcError, Subscribed, API_VERSION,
+    Notification, RpcError, SubscribeParams, Subscribed, API_VERSION,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -52,6 +54,16 @@ struct Replay {
     rec: Recording,
     speed: f64,
     ep: Endpoint,
+    /// Per connection: set to stop the stream of its current subscription.
+    streams: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+}
+
+impl Replay {
+    fn stop_stream(&self, conn: u64) {
+        if let Some(old) = self.streams.lock().expect("streams").remove(&conn) {
+            old.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 fn line(env: &EventEnvelope) -> String {
@@ -66,6 +78,10 @@ fn line(env: &EventEnvelope) -> String {
 impl Handler for Replay {
     fn should_stop(&self) -> bool {
         false
+    }
+
+    fn disconnected(&self, conn: &Conn) {
+        self.stop_stream(conn.id);
     }
 
     fn handle(&self, conn: &Conn, m: &str, p: Value) -> Result<Value, RpcError> {
@@ -92,7 +108,26 @@ impl Handler for Replay {
                 last_seq: self.rec.events.last().map_or(0, |e| e.seq),
             }),
             method::SUBSCRIBE => {
-                let events = self.rec.events.clone();
+                // Like the real daemon: filters apply, `since_seq` skips what
+                // the client has, and a new subscription replaces the old one.
+                let s = params::<SubscribeParams>(p)?;
+                let since = s.since_seq.unwrap_or(u64::MAX);
+                let events: Vec<EventEnvelope> = self
+                    .rec
+                    .events
+                    .iter()
+                    .filter(|e| {
+                        crate::bus::wants(&s.topics, s.job_id.as_deref(), &e.event)
+                            && (since == u64::MAX || e.seq > since)
+                    })
+                    .cloned()
+                    .collect();
+                self.stop_stream(conn.id);
+                let stop = Arc::new(AtomicBool::new(false));
+                self.streams
+                    .lock()
+                    .expect("streams")
+                    .insert(conn.id, Arc::clone(&stop));
                 let tx = conn.tx.clone();
                 let speed = self.speed.max(0.001);
                 std::thread::spawn(move || {
@@ -101,7 +136,7 @@ impl Handler for Replay {
                         let wait = ((e.time - prev) / speed).clamp(0.0, 10.0);
                         prev = e.time;
                         std::thread::sleep(Duration::from_secs_f64(wait));
-                        if tx.send(line(&e)).is_err() {
+                        if stop.load(Ordering::SeqCst) || tx.send(line(&e)).is_err() {
                             return;
                         }
                     }
@@ -111,7 +146,10 @@ impl Handler for Replay {
                     missed: false,
                 })
             }
-            method::UNSUBSCRIBE => result(wrangle_api::Empty {}),
+            method::UNSUBSCRIBE => {
+                self.stop_stream(conn.id);
+                result(wrangle_api::Empty {})
+            }
             method::JOB_GET => {
                 let id = params::<JobRef>(p)?.job_id;
                 let j = self
@@ -171,6 +209,7 @@ pub fn serve(ep: &Endpoint, file: &Path, speed: f64) -> Result<(), String> {
             rec,
             speed,
             ep: ep.clone(),
+            streams: Mutex::new(HashMap::new()),
         }),
     );
     Ok(())

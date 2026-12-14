@@ -37,7 +37,7 @@ pub fn copy_dir(from: &Path, to: &Path) {
 }
 
 pub fn write(root: &Path, rel: &str, data: &[u8]) {
-    let p = wrangle_mhl::local_path(root, rel);
+    let p = wrangle_mhl::local_path(root, rel).unwrap();
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, data).unwrap();
 }
@@ -64,7 +64,7 @@ pub fn seal(
     collect(history.root(), "", &ignore, &mut files, &mut children);
 
     for rel in files {
-        let path = wrangle_mhl::local_path(history.root(), &rel);
+        let path = wrangle_mhl::local_path(history.root(), &rel).unwrap();
         let md = fs::metadata(&path).unwrap();
         let mut hashes = Vec::new();
         for f in formats {
@@ -77,7 +77,7 @@ pub fn seal(
             );
         }
         // Build from a native path to exercise separator conversion.
-        let native = wrangle_mhl::local_path(Path::new(""), &rel);
+        let native = wrangle_mhl::local_path(Path::new(""), &rel).unwrap();
         list.hashes.push(MediaHash::file(
             &native,
             md.len(),
@@ -86,7 +86,7 @@ pub fn seal(
         )?);
     }
     for child in children {
-        let child_root = wrangle_mhl::local_path(history.root(), &child);
+        let child_root = wrangle_mhl::local_path(history.root(), &child).unwrap();
         let child_history = History::open(&child_root)?;
         if let Some(r) = child_history.reference_from(history.root())? {
             list.references.push(r);

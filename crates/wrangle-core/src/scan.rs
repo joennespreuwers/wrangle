@@ -35,6 +35,8 @@ pub struct Scan {
     pub dirs: Vec<PathBuf>,
     pub ignored: Vec<PathBuf>,
     pub symlinks: Vec<PathBuf>,
+    /// Sockets, FIFOs and devices: not files, never copied.
+    pub special: Vec<PathBuf>,
 }
 
 /// The card fingerprint (plan §3.1): a hash of the sorted
@@ -85,7 +87,13 @@ pub fn scan(root: &Path, ignore: &[String]) -> io::Result<Scan> {
 }
 
 fn walk(root: &Path, rel: &Path, ignore: &[String], out: &mut Scan) -> io::Result<()> {
-    let mut entries: Vec<_> = std::fs::read_dir(root.join(rel))?.collect::<Result<_, _>>()?;
+    let dir = root.join(rel);
+    let named =
+        |e: io::Error| io::Error::new(e.kind(), format!("cannot read {}: {e}", dir.display()));
+    let mut entries: Vec<_> = std::fs::read_dir(&dir)
+        .map_err(named)?
+        .collect::<Result<_, _>>()
+        .map_err(named)?;
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let name = e.file_name();
@@ -108,8 +116,8 @@ fn walk(root: &Path, rel: &Path, ignore: &[String], out: &mut Scan) -> io::Resul
                 mtime: m.modified()?,
             });
         } else {
-            // Sockets, fifos, devices: never on a camera card. Report as ignored.
-            out.ignored.push(rel_child);
+            // Sockets, fifos, devices: never on a camera card, never copied.
+            out.special.push(rel_child);
         }
     }
     Ok(())

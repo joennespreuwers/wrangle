@@ -178,9 +178,25 @@ fn resume_after_simulated_crash_cleans_temp_files() {
     fs::write(&temp, b"half a file").unwrap();
     fs::write(&final_path, b"garbage the journal doesn't know about").unwrap();
 
+    // The temp file is ours and goes. The final file may not be ours (the
+    // journal never saw it written): it is checked, reported and kept.
     let r2 = wrangle_core::resume(&r1.job_id, &mut j, &opts(), &mut |_| {}).unwrap();
-    assert_eq!(r2.outcome, Outcome::Verified);
     assert!(!temp.exists(), "temp leftovers are removed on resume");
+    assert_eq!(r2.outcome, Outcome::Failed);
+    assert!(!r2.safe_to_format.safe);
+    assert_eq!(
+        fs::read(&final_path).unwrap(),
+        b"garbage the journal doesn't know about"
+    );
+    let x = r2.files.iter().find(|x| x.path == pending.path).unwrap();
+    assert!(
+        matches!(&x.destinations[0].status, DestStatus::Failed(e) if e.contains("already at the destination"))
+    );
+
+    // Moved away: the next resume copies it.
+    fs::remove_file(&final_path).unwrap();
+    let r3 = wrangle_core::resume(&r1.job_id, &mut j, &opts(), &mut |_| {}).unwrap();
+    assert_eq!(r3.outcome, Outcome::Verified);
     assert_copies_identical(&f);
 }
 
@@ -196,7 +212,9 @@ fn resume_refuses_a_different_card() {
     // Card formatted and re-shot with the same label.
     fs::write(f.src.join("CLIPS/A002C009.MOV"), b"new take").unwrap();
     match wrangle_core::resume(&r1.job_id, &mut j, &opts(), &mut |_| {}) {
-        Err(JobError::CannotResume(m)) => assert!(m.contains("not the same card"), "{m}"),
+        Err(JobError::CannotResume(m)) => {
+            assert!(m.contains("not the card this job copied"), "{m}")
+        }
         other => panic!("expected refusal, got {:?}", other.map(|r| r.outcome)),
     }
 }
@@ -511,4 +529,78 @@ fn journal_persists_across_reopen() {
     assert_eq!(jobs[0].phase, "paused");
     let r = wrangle_core::resume(&id, &mut j, &opts(), &mut |_| {}).unwrap();
     assert_eq!(r.outcome, Outcome::Verified);
+}
+
+/// The job stopped before its card folder existed on a drive (a crash right
+/// after the journal row, or someone removed the empty folder): with the
+/// drive itself present, resume creates the folder and copies, instead of
+/// calling the drive "not connected" forever.
+#[test]
+fn resume_recreates_a_missing_card_folder_on_a_present_drive() {
+    let f = fixture();
+    let mut j = journal(&f);
+    let r1 = wrangle_core::start(&spec(&f), &mut j, &pausing_opts(0), &mut |_| {}).unwrap();
+    assert_eq!(r1.outcome, Outcome::Paused);
+    fs::remove_dir_all(f.d2.join("A002")).unwrap();
+    let r2 = wrangle_core::resume(&r1.job_id, &mut j, &opts(), &mut |_| {}).unwrap();
+    assert_eq!(r2.outcome, Outcome::Verified, "{:#?}", r2.files);
+    assert_copies_identical(&f);
+}
+
+/// A card that comes back at another mount path (`NO NAME 1`) and a drive
+/// that comes back in another dock: resume follows both when told where.
+#[test]
+fn resume_follows_a_card_and_a_drive_at_new_paths() {
+    let f = fixture();
+    let mut j = journal(&f);
+    let o = opts();
+    o.control.pause(); // stop before anything is copied
+    let r1 = wrangle_core::start(&spec(&f), &mut j, &o, &mut |_| {}).unwrap();
+    assert_eq!(r1.outcome, Outcome::Paused);
+
+    // The card remounts under another name; drive 2 moves too.
+    let card2 = f.dir.path().join("A002 1");
+    let drive2 = f.dir.path().join("SSD_2 1");
+    fs::rename(&f.src, &card2).unwrap();
+    fs::rename(&f.d2, &drive2).unwrap();
+
+    // Without the new paths: refused, and the message says what to do.
+    match wrangle_core::resume(&r1.job_id, &mut j, &opts(), &mut |_| {}) {
+        Err(JobError::CannotResume(m)) => assert!(m.contains("--source"), "{m}"),
+        other => panic!("expected refusal, got {:?}", other.map(|r| r.outcome)),
+    }
+
+    // A different card at the new path is refused.
+    let other = f.dir.path().join("OTHER");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("X.MOV"), b"x").unwrap();
+    let bad = wrangle_core::Moved {
+        source: Some(other),
+        dests: Vec::new(),
+    };
+    match wrangle_core::resume_moved(&r1.job_id, &mut j, &opts(), &bad, &mut |_| {}) {
+        Err(JobError::CannotResume(m)) => assert!(m.contains("not the card"), "{m}"),
+        other => panic!("expected refusal, got {:?}", other.map(|r| r.outcome)),
+    }
+
+    let moved = wrangle_core::Moved {
+        source: Some(card2.clone()),
+        dests: vec![(1, drive2.clone())],
+    };
+    let r2 = wrangle_core::resume_moved(&r1.job_id, &mut j, &opts(), &moved, &mut |_| {}).unwrap();
+    assert_eq!(r2.outcome, Outcome::Verified, "{:#?}", r2.destinations);
+    for x in &r2.files {
+        let want = fs::read(card2.join(&x.path)).unwrap();
+        assert_eq!(fs::read(f.d1.join("A002").join(&x.path)).unwrap(), want);
+        assert_eq!(fs::read(drive2.join("A002").join(&x.path)).unwrap(), want);
+    }
+    // The new paths are kept in the journal.
+    let data = j.load(&r1.job_id).unwrap().unwrap();
+    assert_eq!(data.job.source, fs::canonicalize(&card2).unwrap());
+    // Still named after the card, not the path it came back at.
+    assert_eq!(r2.card_name.as_deref(), Some("A002"));
+    assert_eq!(
+        data.dests[1].root,
+        fs::canonicalize(&drive2).unwrap().join("A002")
+    );
 }

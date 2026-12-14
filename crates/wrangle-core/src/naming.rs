@@ -203,10 +203,10 @@ impl Preset {
         let p = self;
         for r in &p.camera_rules {
             regex::Regex::new(&r.pattern)
-                .map_err(|e| format!("camera rule {:?}: {e}", r.pattern))?;
+                .map_err(|e| format!("camera rule `{}`: {e}", r.pattern))?;
         }
         if let Some(c) = &p.card_pattern {
-            regex::Regex::new(c).map_err(|e| format!("card_pattern {c:?}: {e}"))?;
+            regex::Regex::new(c).map_err(|e| format!("card_pattern `{c}`: {e}"))?;
         }
         if let Some(t) = &p.path {
             parse_template(t)?;
@@ -229,7 +229,7 @@ impl Preset {
         let pat = self.card_pattern.as_ref()?;
         let re = regex::Regex::new(pat).ok()?;
         (!re.is_match(label)).then(|| {
-            format!("card label {label:?} does not match the preset's pattern {pat:?}: a typo?")
+            format!("card label {label:?} does not match the preset's pattern `{pat}`: a typo?")
         })
     }
 }
@@ -425,7 +425,16 @@ impl Tokens {
         match fmt {
             None => Ok(v),
             Some(f) if !f.is_empty() && f.chars().all(|c| c.is_ascii_digit()) => {
-                let width: usize = f.parse().unwrap_or(0);
+                // A folder name is at most 255 characters anyway; a larger
+                // width would only make the formatter panic.
+                let width: usize = match f.parse() {
+                    Ok(w) if w <= 64 => w,
+                    _ => {
+                        return Err(format!(
+                            "token {{{name}:{f}}}: padding wider than 64 digits"
+                        ))
+                    }
+                };
                 match v.trim().parse::<u64>() {
                     Ok(n) => Ok(format!("{n:0width$}")),
                     Err(_) => Err(format!(

@@ -19,6 +19,11 @@ use std::path::Path;
 /// ends the whole verification with [`Error::Io`] (a requested stop).
 pub type HashFn<'a> = dyn FnMut(&Path, &str) -> io::Result<Option<String>> + 'a;
 
+/// Computes several hash formats of a file at once (one read): one result
+/// per requested format, `None` for a format it does not support. Errors as
+/// for [`HashFn`].
+pub type MultiHashFn<'a> = dyn FnMut(&Path, &[&str]) -> io::Result<Vec<Option<String>>> + 'a;
+
 /// Options for [`verify`].
 #[derive(Debug, Clone, Default)]
 pub struct VerifyOptions {
@@ -114,8 +119,10 @@ impl VerifyReport {
 /// Verifies every file under `root` against the history in `root/ascmhl`
 /// and any nested histories, hashing contents with `hasher`.
 ///
-/// Each file is checked against its first `original` hash (like `ascmhl`),
-/// using the first recorded format for which `hasher` returns a value.
+/// Each file is checked against every `original` hash recorded for it in a
+/// format `hasher` supports (stricter than `ascmhl`, which checks the first):
+/// a wrong MD5 next to a right xxHash is a mismatch. `hasher` is called once
+/// per format; [`verify_multi`] reads each file once.
 pub fn verify<F>(
     root: impl AsRef<Path>,
     opts: &VerifyOptions,
@@ -123,6 +130,21 @@ pub fn verify<F>(
 ) -> Result<VerifyReport>
 where
     F: FnMut(&Path, &str) -> io::Result<Option<String>>,
+{
+    let mut multi = |p: &Path, formats: &[&str]| -> io::Result<Vec<Option<String>>> {
+        formats.iter().map(|f| hasher(p, f)).collect()
+    };
+    run(root.as_ref(), opts, Some(&mut multi))
+}
+
+/// [`verify`] with a hasher that computes all of a file's formats at once.
+pub fn verify_multi<F>(
+    root: impl AsRef<Path>,
+    opts: &VerifyOptions,
+    mut hasher: F,
+) -> Result<VerifyReport>
+where
+    F: FnMut(&Path, &[&str]) -> io::Result<Vec<Option<String>>>,
 {
     run(root.as_ref(), opts, Some(&mut hasher))
 }
@@ -133,7 +155,11 @@ pub fn verify_structure(root: impl AsRef<Path>, opts: &VerifyOptions) -> Result<
     run(root.as_ref(), opts, None)
 }
 
-fn run(root: &Path, opts: &VerifyOptions, hasher: Option<&mut HashFn<'_>>) -> Result<VerifyReport> {
+fn run(
+    root: &Path,
+    opts: &VerifyOptions,
+    hasher: Option<&mut MultiHashFn<'_>>,
+) -> Result<VerifyReport> {
     let root = std::path::absolute(root).map_err(io_err(root))?;
     let history = History::open(&root)?;
     if history.generations().is_empty() {
@@ -159,7 +185,7 @@ fn run(root: &Path, opts: &VerifyOptions, hasher: Option<&mut HashFn<'_>>) -> Re
 
 struct Ctx<'a, 'h> {
     opts: &'a VerifyOptions,
-    hasher: Option<&'a mut HashFn<'h>>,
+    hasher: Option<&'a mut MultiHashFn<'h>>,
     report: &'a mut VerifyReport,
 }
 
@@ -204,13 +230,13 @@ impl Ctx<'_, '_> {
         for g in history.generations() {
             for r in &g.hash_list.references {
                 let file = local_path(history.root(), &r.path);
-                if !file.is_file() {
+                let Some(file) = file.filter(|f| f.is_file()) else {
                     self.report.reference_issues.push(ReferenceIssue::Missing {
                         history: label.clone(),
                         path: r.path.clone(),
                     });
                     continue;
-                }
+                };
                 let actual = c4_of_file(&file).map_err(io_err(&file))?;
                 if actual != r.c4 {
                     self.report.reference_issues.push(ReferenceIssue::Modified {
@@ -316,35 +342,40 @@ impl Ctx<'_, '_> {
         let Some(hasher) = self.hasher.as_mut() else {
             return Ok(());
         };
-        let originals = entry
+        let originals: Vec<_> = entry
             .hashes
             .iter()
-            .filter(|h| h.action == Some(HashAction::Original));
-        for h in originals {
-            match hasher(path, &h.format) {
-                Ok(Some(actual)) => {
-                    if hash_eq(&h.format, &h.value, &actual) {
-                        self.report.verified.push(shown);
-                    } else {
-                        self.report.hash_mismatches.push(HashMismatch {
-                            path: shown,
-                            format: h.format.clone(),
-                            expected: h.value.clone(),
-                            actual,
-                        });
-                    }
-                    return Ok(());
-                }
-                Ok(None) => continue,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(io_err(path)(e)),
-                Err(e) => {
-                    self.report.read_errors.push(ReadError {
-                        path: shown,
-                        message: e.to_string(),
-                    });
-                    return Ok(());
-                }
+            .filter(|h| h.action == Some(HashAction::Original))
+            .collect();
+        let formats: Vec<&str> = originals.iter().map(|h| h.format.as_str()).collect();
+        let results = match hasher(path, &formats) {
+            Ok(r) => r,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(io_err(path)(e)),
+            Err(e) => {
+                self.report.read_errors.push(ReadError {
+                    path: shown,
+                    message: e.to_string(),
+                });
+                return Ok(());
             }
+        };
+        let mut checked = false;
+        for (h, actual) in originals.iter().zip(results) {
+            let Some(actual) = actual else { continue };
+            checked = true;
+            if !hash_eq(&h.format, &h.value, &actual) {
+                self.report.hash_mismatches.push(HashMismatch {
+                    path: shown,
+                    format: h.format.clone(),
+                    expected: h.value.clone(),
+                    actual,
+                });
+                return Ok(());
+            }
+        }
+        if checked {
+            self.report.verified.push(shown);
+            return Ok(());
         }
         self.report.unverifiable.push(shown);
         Ok(())

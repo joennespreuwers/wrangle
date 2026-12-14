@@ -216,7 +216,8 @@ pub struct Volume {
     pub fs: FsType,
 }
 
-/// Every mounted local volume (network shares are not listed).
+/// Every mounted volume a destination can be on: local drives, and on
+/// macOS also network shares mounted in `/Volumes`.
 pub fn volumes() -> io::Result<Vec<Volume>> {
     imp::volumes()
 }
@@ -263,18 +264,32 @@ pub fn find_volume<'a>(
     }
 }
 
-/// True if `a` and `b` share a physical device, or if both contain
-/// [`PhysicalDevice::Unknown`] (unknown identity is never proof of a
-/// distinct device). Two network shares on the same server overlap. A
-/// [`PhysicalDevice::VirtualDisk`] overlaps with everything.
+/// True if `a` and `b` may share a physical device. Unknown identity is
+/// never proof of a distinct device: [`PhysicalDevice::Unknown`],
+/// [`PhysicalDevice::VirtualDisk`] and an empty set overlap with everything.
+/// Two network shares overlap when their servers are the same machine, or
+/// when that can't be told (a name that doesn't resolve); a share served by
+/// this machine itself overlaps with its disks.
 pub fn same_physical(a: &DeviceSet, b: &DeviceSet) -> bool {
-    if a.has_unknown() && b.has_unknown() {
+    if a.is_empty() || b.is_empty() {
         return true;
     }
-    a.iter().any(|x| b.iter().any(|y| overlaps(x, y)))
+    a.iter().any(|x| b.iter().any(|y| overlaps(x, y, false)))
 }
 
-fn overlaps(x: &PhysicalDevice, y: &PhysicalDevice) -> bool {
+/// Like [`same_physical`], for when someone signed off on counting devices
+/// of unknown identity as separate: only positively identified devices are
+/// compared, and network servers whose names don't resolve are taken to be
+/// the machines they name.
+pub fn same_physical_signed(a: &DeviceSet, b: &DeviceSet) -> bool {
+    let known = |s: &DeviceSet| -> Vec<PhysicalDevice> {
+        s.iter().filter(|d| d.is_identified()).cloned().collect()
+    };
+    let (ka, kb) = (known(a), known(b));
+    ka.iter().any(|x| kb.iter().any(|y| overlaps(x, y, true)))
+}
+
+fn overlaps(x: &PhysicalDevice, y: &PhysicalDevice, signed: bool) -> bool {
     use PhysicalDevice::*;
     match (x, y) {
         (
@@ -289,11 +304,45 @@ fn overlaps(x: &PhysicalDevice, y: &PhysicalDevice) -> bool {
                 ..
             },
         ) => ia == ib || (!na.is_empty() && na == nb),
-        (Network { server: sa, .. }, Network { server: sb, .. }) => sa.eq_ignore_ascii_case(sb),
-        (Unknown { .. }, Unknown { .. }) => true,
+        (Network { server: sa, .. }, Network { server: sb, .. }) => {
+            if sa.eq_ignore_ascii_case(sb) {
+                return true;
+            }
+            match (resolve(sa), resolve(sb)) {
+                (Some(a), Some(b)) => a.iter().any(|x| b.contains(x)),
+                // Can't tell (a Bonjour service name, no network): the same
+                // NAS may be mounted under two names.
+                _ => !signed,
+            }
+        }
+        (Network { server, .. }, Disk { .. }) | (Disk { .. }, Network { server, .. }) => {
+            resolve(server).is_some_and(|ips| ips.iter().any(|ip| ip.is_loopback()))
+        }
+        (Unknown { .. }, _) | (_, Unknown { .. }) => true,
         (VirtualDisk { .. }, _) | (_, VirtualDisk { .. }) => true,
-        _ => false,
     }
+}
+
+/// The addresses a network server name resolves to, cached for the life of
+/// the process. `None` when it doesn't resolve.
+fn resolve(server: &str) -> Option<Vec<std::net::IpAddr>> {
+    use std::collections::HashMap;
+    use std::net::ToSocketAddrs;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<String, Option<Vec<std::net::IpAddr>>>>> = Mutex::new(None);
+    let key = server.to_ascii_lowercase();
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = g.get_or_insert_with(HashMap::new).get(&key) {
+        return hit.clone();
+    }
+    let host = key.trim_start_matches('[').trim_end_matches(']');
+    let found = (host, 0u16)
+        .to_socket_addrs()
+        .ok()
+        .map(|a| a.map(|s| s.ip()).collect::<Vec<_>>())
+        .filter(|v| !v.is_empty());
+    g.as_mut().expect("set").insert(key, found.clone());
+    found
 }
 
 /// Splits a network mount source into `(server, share)`.
@@ -882,8 +931,21 @@ mod imp {
                 continue; // system, VM, preboot volumes
             }
             let from = s(&st.f_mntfromname);
+            let fstype = s(&st.f_fstypename);
+            if matches!(fstype.as_str(), "smbfs" | "nfs" | "afpfs" | "webdav") {
+                // A NAS share mounted in /Volumes: a destination like any
+                // other. Named by its mount folder; no volume UUID.
+                let mount = PathBuf::from(mount);
+                out.push(Volume {
+                    fs: FsType::from_os_name(&fstype),
+                    label: mount.file_name().map(|n| n.to_string_lossy().into_owned()),
+                    mount,
+                    uuid: None,
+                });
+                continue;
+            }
             let Some(bsd) = from.strip_prefix("/dev/") else {
-                continue; // network shares, devfs
+                continue; // devfs and other pseudo file systems
             };
             let (label, uuid) = if session.0.is_null() {
                 (None, None)
@@ -1601,8 +1663,16 @@ mod tests {
     fn network_shares_on_one_server_are_one_device() {
         let a = set(vec![net("nas", "A")]);
         assert!(same_physical(&a, &set(vec![net("NAS", "B")])));
-        assert!(!same_physical(&a, &set(vec![net("nas2", "A")])));
-        assert!(!same_physical(&a, &set(vec![disk("serial:A", "nas")])));
+        // Names that don't resolve may be one machine; after a sign-off
+        // they are taken at their word.
+        assert!(same_physical(&a, &set(vec![net("nas2", "A")])));
+        assert!(!same_physical_signed(&a, &set(vec![net("nas2", "A")])));
+        // Addresses that differ are different machines.
+        let x = set(vec![net("192.0.2.1", "A")]);
+        assert!(!same_physical(&x, &set(vec![net("192.0.2.2", "A")])));
+        assert!(same_physical(&x, &set(vec![net("192.0.2.1", "B")])));
+        // A remote share is not a local disk.
+        assert!(!same_physical(&x, &set(vec![disk("serial:A", "nas")])));
     }
 
     #[test]
@@ -1620,9 +1690,12 @@ mod tests {
         // An empty set is treated as unknown.
         assert!(same_physical(&DeviceSet::new(), &u));
         assert!(same_physical(&DeviceSet::new(), &DeviceSet::new()));
-        // Unknown vs a known disk: not proven the same.
-        assert!(!same_physical(&u, &d));
+        // Unknown vs a known disk: it may be that disk.
+        assert!(same_physical(&u, &d));
         assert!(same_physical(&d, &d));
+        // After a sign-off, only identified devices are compared.
+        assert!(!same_physical_signed(&u, &d));
+        assert!(same_physical_signed(&d, &d));
     }
 
     #[test]

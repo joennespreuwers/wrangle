@@ -22,6 +22,8 @@ use wrangle_io::{AlignedBuf, CacheBypass};
 
 /// Write attempts allowed per file and destination (1 copy + 1 re-copy).
 const MAX_WRITE_ATTEMPTS: u32 = 2;
+/// How long a pause or cancel waits for readers stuck on a drive.
+const STOP_GRACE: Duration = Duration::from_secs(3);
 const SOURCE_READ_ATTEMPTS: u32 = 3;
 
 /// `None` = the source; `Some(d)` = destination `d`.
@@ -162,6 +164,7 @@ pub(crate) fn verify_pass(ctx: &mut Ctx) -> Result<(), JobError> {
     drop(tx);
 
     let mut throttle = Throttle::new();
+    let mut stop_seen: Option<Instant> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok((who, i, r)) => apply(ctx, who, i, r)?,
@@ -170,6 +173,12 @@ pub(crate) fn verify_pass(ctx: &mut Ctx) -> Result<(), JobError> {
         }
         if ctx.check_control() {
             stop.store(true, Ordering::Relaxed);
+            // A drive that stopped answering keeps its reader blocked: a
+            // pause or cancel doesn't wait for it. Its files stay `written`
+            // (not verified); the stuck thread is left to end on its own.
+            if stop_seen.get_or_insert_with(Instant::now).elapsed() >= STOP_GRACE {
+                break;
+            }
         }
         if throttle.ready() {
             for (who, m) in &meters {
@@ -183,7 +192,9 @@ pub(crate) fn verify_pass(ctx: &mut Ctx) -> Result<(), JobError> {
         }
     }
     for h in handles {
-        h.join().expect("verifier panicked");
+        if stop_seen.is_none() || h.is_finished() {
+            h.join().expect("verifier panicked");
+        }
     }
     ctx.emit(Event::Progress {
         stage: Stage::Verify,
@@ -212,7 +223,14 @@ fn apply(ctx: &mut Ctx, who: Who, i: usize, r: Outcome) -> Result<(), JobError> 
                         // Matches a hash of a source read that failed.
                         return ctx.demote_copies(i);
                     }
-                    if digest == expected {
+                    let rel = &ctx.data.files[i].rel;
+                    let grown = digest != expected
+                        && crate::mhl::chain_grew_from(
+                            rel,
+                            &ctx.data.job.source.join(rel),
+                            &ctx.data.dests[d].root.join(rel),
+                        );
+                    if digest == expected || grown {
                         let fd = &mut ctx.data.files[i].dests[d];
                         fd.state = FdState::Verified;
                         fd.hash = Some(digest);

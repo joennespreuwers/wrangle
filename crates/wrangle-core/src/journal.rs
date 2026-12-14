@@ -189,6 +189,9 @@ pub struct JobOptions {
     /// The card folder's name, when not taken from the source.
     #[serde(default)]
     pub card_name: Option<String>,
+    /// Report formats written when the job ends (see `JobSpec`).
+    #[serde(default)]
+    pub report_formats: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +299,32 @@ pub struct JobData {
     pub job: JobRow,
     pub dests: Vec<DestRow>,
     pub files: Vec<FileRow>,
+}
+
+impl JobData {
+    /// Why this job can't be resumed, if it can't: it was cancelled, or it
+    /// already ended with every file verified on every destination. A
+    /// finished job is never re-run: that would repeat its verdict for a card
+    /// that may have been reused since.
+    pub fn why_not_resumable(&self) -> Option<String> {
+        match self.job.phase {
+            JobPhase::Cancelled => Some("the job was cancelled".into()),
+            JobPhase::Completed
+                if self.dests.iter().all(|d| d.state == DestState::Active)
+                    && self.files.iter().all(|f| {
+                        f.source_error.is_none()
+                            && f.dests.iter().all(|x| x.state == FdState::Verified)
+                    }) =>
+            {
+                Some(
+                    "the job already finished with every copy verified; to check the \
+                     copies again, run `wrangle verify <card folder>` on each destination"
+                        .into(),
+                )
+            }
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -541,6 +570,28 @@ impl Journal {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
+        }
+        match std::fs::metadata(path) {
+            // SQLite would take an empty file for a new journal and the job
+            // history would be gone without a word.
+            Ok(m) if m.len() == 0 => {
+                return Err(conv_err(format!(
+                    "the journal {} is empty (0 bytes): it was truncated or replaced. \
+                     Restore it from a backup, or move it away to start a new one",
+                    path.display()
+                )))
+            }
+            Ok(_) => {}
+            Err(_) => {
+                // New journal: user-only, it lists every card and path.
+                let mut o = std::fs::OpenOptions::new();
+                o.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+                let _ = o.open(path);
+                let conn = Connection::open(path)?;
+                return Self::init(conn);
+            }
         }
         let conn = Connection::open(path)?;
         Self::init(conn)
@@ -819,6 +870,40 @@ impl Journal {
         Ok(())
     }
 
+    /// Records that the card of a job is now mounted at another path.
+    pub fn set_source(&mut self, id: &str, source: &Path) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET source = ?2, source_display = ?3 WHERE id = ?1",
+            params![id, path_to_bytes(source), source.to_string_lossy()],
+        )?;
+        Ok(())
+    }
+
+    /// Stores a job's options again (after a change on resume).
+    pub fn set_options(&mut self, id: &str, o: &JobOptions) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET options_json = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(o).expect("options serialise")],
+        )?;
+        Ok(())
+    }
+
+    /// Records that a destination drive is now mounted at another path.
+    pub fn move_dest(&mut self, id: &str, d: usize, parent: &Path, root: &Path) -> Result<()> {
+        self.conn.execute(
+            "UPDATE destinations SET parent = ?3, root = ?4, root_display = ?5 \
+             WHERE job_id = ?1 AND idx = ?2",
+            params![
+                id,
+                d as i64,
+                path_to_bytes(parent),
+                path_to_bytes(root),
+                root.to_string_lossy()
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn set_dest(&mut self, id: &str, d: usize, row: &DestRow) -> Result<()> {
         self.conn.execute(
             "UPDATE destinations SET state = ?3, reason = ?4, sync_method = ?5, mhl = ?6, \
@@ -905,7 +990,8 @@ impl Journal {
 
     /// Catalogue search (plan §1.3, §5.5): every copy of every file whose
     /// path matches `query`, across all jobs ever run. `query` is a
-    /// case-insensitive substring, or a pattern with `*` and `?`.
+    /// case-insensitive substring, or a pattern with `*` and `?` for the
+    /// whole path or, without a `/`, for the file name.
     pub fn find(&self, query: &str, limit: usize) -> Result<Vec<CatalogueHit>> {
         let mut pat = String::new();
         let glob = query.contains(['*', '?']);
@@ -934,10 +1020,20 @@ impl Journal {
              JOIN jobs j ON j.id = f.job_id \
              JOIN file_dest fd ON fd.job_id = f.job_id AND fd.file_idx = f.idx \
              JOIN destinations d ON d.job_id = f.job_id AND d.idx = fd.dest_idx \
-             WHERE f.rel_display LIKE ?1 ESCAPE '\\' \
+             WHERE (f.rel_display LIKE ?1 ESCAPE '\\' OR f.rel_display LIKE ?2 ESCAPE '\\') \
              ORDER BY j.created_unix DESC, f.job_id, f.idx, d.idx",
         )?;
-        let rows = stmt.query_map(params![pat], |r| {
+        // A pattern without a folder (`IMG_000?.CR3`) matches the file name
+        // in any folder too, not only a file at the card's top level.
+        let in_any_folder = if glob && !query.contains('/') {
+            // Paths are stored with the system's separator; `\` is the
+            // LIKE escape character, so it is written twice.
+            let sep = if cfg!(windows) { "\\\\" } else { "/" };
+            format!("%{sep}{pat}")
+        } else {
+            pat.clone()
+        };
+        let rows = stmt.query_map(params![pat, in_any_folder], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
@@ -1024,6 +1120,29 @@ impl Journal {
         }
     }
 
+    /// Stored reports of jobs created since `since_unix`, with their options.
+    pub fn reports_since(&self, since_unix: i64) -> Result<Vec<(crate::JobReport, JobOptions)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT report_json, options_json FROM jobs \
+             WHERE created_unix >= ?1 AND report_json IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![since_unix], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (report, options) = row?;
+            let Ok(report) = serde_json::from_str(&report) else {
+                continue;
+            };
+            let options = options
+                .and_then(|o| serde_json::from_str(&o).ok())
+                .unwrap_or_default();
+            out.push((report, options));
+        }
+        Ok(out)
+    }
+
     /// Marks jobs left `running` (the process that ran them died) as
     /// paused, so they can be resumed. Returns their ids.
     pub fn interrupt_running(&mut self, reason: &str) -> Result<Vec<String>> {
@@ -1043,11 +1162,28 @@ impl Journal {
     /// Cards seen since `since_unix`, most recently offloaded first, with
     /// the verdict of each card's latest job.
     pub fn cards(&self, since_unix: i64, limit: usize) -> Result<Vec<CardSummary>> {
-        let mut stmt = self.conn.prepare(
+        self.card_rows("created_unix >= ?1", &since_unix, limit)
+    }
+
+    /// One card by fingerprint, with all its jobs.
+    pub fn card(&self, fingerprint: &str) -> Result<Option<CardSummary>> {
+        Ok(self
+            .card_rows("fingerprint = ?1", &fingerprint, 1)?
+            .into_iter()
+            .next())
+    }
+
+    fn card_rows(
+        &self,
+        filter: &str,
+        arg: &dyn rusqlite::ToSql,
+        limit: usize,
+    ) -> Result<Vec<CardSummary>> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT fingerprint, source_display, id, phase, created_unix, report_json FROM jobs \
-             WHERE created_unix >= ?1 ORDER BY created_unix DESC, rowid DESC",
-        )?;
-        let rows = stmt.query_map(params![since_unix], |r| {
+             WHERE {filter} ORDER BY created_unix DESC, rowid DESC"
+        ))?;
+        let rows = stmt.query_map(params![arg], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1058,15 +1194,17 @@ impl Journal {
             ))
         })?;
         let mut cards: Vec<CardSummary> = Vec::new();
+        let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for row in rows {
             let (fp, source, id, phase, created, report) = row?;
-            if let Some(c) = cards.iter_mut().find(|c| c.fingerprint == fp) {
-                c.jobs.push(id);
+            if let Some(&i) = at.get(&fp) {
+                cards[i].jobs.push(id);
                 continue;
             }
             if cards.len() >= limit {
                 continue;
             }
+            at.insert(fp.clone(), cards.len());
             let safe = report
                 .and_then(|j| serde_json::from_str::<crate::JobReport>(&j).ok())
                 .map(|r| r.safe_to_format);

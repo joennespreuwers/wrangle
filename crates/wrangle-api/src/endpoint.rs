@@ -96,6 +96,14 @@ impl Endpoint {
 
     /// Creates the socket's folder, user-only (Unix).
     pub fn prepare_dir(&self) -> io::Result<()> {
+        // A data folder we create is user-only: the journal lists every
+        // card and path. One the user made (WRANGLE_HOME) keeps its mode.
+        #[cfg(unix)]
+        if !self.data_dir.exists() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(&self.data_dir)?;
+            std::fs::set_permissions(&self.data_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
         std::fs::create_dir_all(&self.data_dir)?;
         #[cfg(unix)]
         if let Some(dir) = self.address.parent() {

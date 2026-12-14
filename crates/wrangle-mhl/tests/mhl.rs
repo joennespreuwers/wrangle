@@ -123,12 +123,12 @@ fn ascmhl_files_reserialize_byte_identical() {
         "A001/ascmhl/0002_A001_2026-12-03_124035Z.mhl",
     ];
     for f in files {
-        let bytes = fs::read(local_path(&day, f)).unwrap();
+        let bytes = fs::read(local_path(&day, f).unwrap()).unwrap();
         let list = parse_hashlist(&bytes).unwrap();
         assert_eq!(write_hashlist(&list).unwrap(), bytes, "{f}");
     }
     for f in ["ascmhl/ascmhl_chain.xml", "A001/ascmhl/ascmhl_chain.xml"] {
-        let bytes = fs::read(local_path(&day, f)).unwrap();
+        let bytes = fs::read(local_path(&day, f).unwrap()).unwrap();
         let chain = parse_chain(&bytes).unwrap();
         assert_eq!(write_chain(&chain).unwrap(), bytes, "{f}");
     }
@@ -196,7 +196,7 @@ fn write_then_verify_and_detect_changes() {
     // Same size, different bytes → hash mismatch. Different size → size mismatch.
     write(&root, "Clips/C001.mov", b"clip ONE");
     write(&root, "Clips/C002.mov", b"longer clip two");
-    fs::remove_file(local_path(&root, "Sound/S001.wav")).unwrap();
+    fs::remove_file(local_path(&root, "Sound/S001.wav").unwrap()).unwrap();
     write(&root, "Sound/S002.wav", b"new");
     let report = verify(&root, &VerifyOptions::default(), hasher).unwrap();
     assert!(!report.is_ok());
@@ -406,7 +406,7 @@ fn paths_are_slash_separated() {
     }
     // Reading back maps to a native path that exists.
     let list = parse_hashlist(text.as_bytes()).unwrap();
-    assert!(local_path(&root, &list.hashes[0].path).is_file());
+    assert!(local_path(&root, &list.hashes[0].path).unwrap().is_file());
     assert!(verify(&root, &VerifyOptions::default(), hasher)
         .unwrap()
         .is_ok());
@@ -473,13 +473,10 @@ fn reads_copied_fixture_after_append() {
 fn mutated_inputs_round_trip_or_fail_cleanly() {
     let day = fixture("Day");
     let seeds = [
-        fs::read(local_path(&day, "ascmhl/0001_Day_2026-12-03_124035Z.mhl")).unwrap(),
-        fs::read(local_path(
-            &day,
-            "A001/ascmhl/0001_A001_2026-12-03_124034Z.mhl",
-        ))
-        .unwrap(),
-        fs::read(local_path(&day, "ascmhl/ascmhl_chain.xml")).unwrap(),
+        fs::read(local_path(&day, "ascmhl/0001_Day_2026-12-03_124035Z.mhl").unwrap()).unwrap(),
+        fs::read(local_path(&day, "A001/ascmhl/0001_A001_2026-12-03_124034Z.mhl").unwrap())
+            .unwrap(),
+        fs::read(local_path(&day, "ascmhl/ascmhl_chain.xml").unwrap()).unwrap(),
     ];
     let alphabet = b"<>/&;\"'= \r\n\t0123456789:+-.TZacmhx#\x00\xff";
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -515,4 +512,24 @@ fn mutated_inputs_round_trip_or_fail_cleanly() {
             }
         }
     }
+}
+
+/// Every recorded format is checked, not only the first: a file whose MD5
+/// no longer matches is a mismatch even when its xxHash still matches.
+#[test]
+fn verify_checks_every_recorded_format() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("A001");
+    write(&root, "Clips/C001.mov", b"clip one");
+    seal(&root, &["xxh64", "md5"], ProcessType::Transfer, &[]).unwrap();
+    let wrong_md5 = |p: &Path, f: &str| -> std::io::Result<Option<String>> {
+        Ok(match f {
+            "md5" => Some("00000000000000000000000000000000".into()),
+            _ => hasher(p, f)?,
+        })
+    };
+    let report = verify(&root, &VerifyOptions::default(), wrong_md5).unwrap();
+    assert_eq!(report.hash_mismatches.len(), 1, "{report}");
+    assert_eq!(report.hash_mismatches[0].format, "md5");
+    assert!(report.verified.is_empty());
 }

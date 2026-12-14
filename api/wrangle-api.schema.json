@@ -3,7 +3,7 @@
   "$id": "https://github.com/joennespreuwers/wrangle/blob/main/api/wrangle-api.schema.json",
   "title": "Wrangle daemon API",
   "description": "JSON-RPC 2.0, one JSON object per line, over a local socket. Generated from the wrangle-api crate; do not edit.",
-  "x-api-version": "1.1.0",
+  "x-api-version": "1.2.0",
   "x-methods": [
     {
       "name": "api.hello",
@@ -89,7 +89,7 @@
       "name": "job.resume",
       "description": "Continue a paused, interrupted or partial job.",
       "params": {
-        "$ref": "#/$defs/JobRef"
+        "$ref": "#/$defs/ResumeParams"
       },
       "result": {
         "$ref": "#/$defs/Started"
@@ -1731,6 +1731,26 @@
         }
       }
     },
+    "MovedDestination": {
+      "type": "object",
+      "properties": {
+        "destination": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Index of the destination in the job, from 0 (as in events)."
+        },
+        "path": {
+          "type": "string",
+          "description": "The folder that holds the card folder now (as given to `offload -d`)."
+        }
+      },
+      "required": [
+        "destination",
+        "path"
+      ],
+      "description": "A destination drive at a new path."
+    },
     "OffloadRequest": {
       "type": "object",
       "properties": {
@@ -2398,6 +2418,32 @@
         "path"
       ],
       "description": "Where a report went, or why it could not be written."
+    },
+    "ResumeParams": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The card's mount path now, when it came back at another path\n(`/Volumes/NO NAME 1`). It must still be the same card."
+        },
+        "moved_destinations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MovedDestination"
+          },
+          "description": "Destination drives that are mounted at another path now."
+        }
+      },
+      "required": [
+        "job_id"
+      ],
+      "description": "Parameters of `job.resume` (API 1.2): a job id, plus where the card or\ndrives are mounted now when they moved since the job ran."
     },
     "RpcError": {
       "type": "object",
@@ -3142,6 +3188,32 @@
           "properties": {
             "kind": {
               "type": "string",
+              "const": "special_files_skipped"
+            },
+            "count": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "examples": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "count",
+            "examples"
+          ],
+          "description": "Sockets, FIFOs or device files on the source: not copied."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
               "const": "zero_byte_files"
             },
             "count": {
@@ -3155,6 +3227,25 @@
             "count"
           ],
           "description": "Zero-byte files are often a camera fault (plan §5.2)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "empty_source"
+            },
+            "ignored": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "ignored"
+          ],
+          "description": "The source holds no files to copy (all ignored, or nothing there):\noften the wrong folder, or a card that did not mount fully."
         },
         {
           "type": "object",

@@ -176,12 +176,27 @@ pub fn resolve(
     if spec.algos.is_empty() {
         return Err("no hash algorithm given".into());
     }
-    spec.min_copies = req
+    let copies = req
         .copies
         .map(|c| c as usize)
         .or(preset.copies)
-        .unwrap_or(2)
-        .max(1);
+        .unwrap_or(2);
+    if copies == 0 {
+        return Err("copies must be at least 1".into());
+    }
+    spec.min_copies = copies;
+    if copies > spec.destinations.len() {
+        notes.push(format!(
+            "{copies} copies are needed but there are only {} destination(s): \
+             the card will not be SAFE TO FORMAT",
+            spec.destinations.len()
+        ));
+    }
+    if spec.mode == VerifyMode::Inline {
+        notes.push(
+            "inline mode does not read the copies back: the card will not be SAFE TO FORMAT".into(),
+        );
+    }
     spec.legacy_mhl = req.legacy_mhl || preset.legacy_mhl.unwrap_or(false);
     spec.chunk_size = (req.chunk_mib.unwrap_or(8) as usize).clamp(1, 256) << 20;
     // Only the tokens that name things go into reports.
@@ -361,6 +376,29 @@ mod tests {
     }
 
     #[test]
+    fn copies_that_cannot_be_met_are_named_and_zero_is_refused() {
+        let mut r = req("/Volumes/Untitled");
+        r.destinations = vec![PresetDest::Path(abs("/tmp").into())];
+        r.copies = Some(3);
+        let b = resolve(&r, Path::new("/x"), &fake_volumes).unwrap();
+        assert!(
+            b.notes.iter().any(|n| n.contains("only 1 destination")),
+            "{:?}",
+            b.notes
+        );
+        r.copies = Some(1);
+        r.mode = Some(VerifyMode::Inline);
+        let b = resolve(&r, Path::new("/x"), &fake_volumes).unwrap();
+        assert!(
+            b.notes.iter().any(|n| n.contains("inline")),
+            "{:?}",
+            b.notes
+        );
+        r.copies = Some(0);
+        assert!(resolve(&r, Path::new("/x"), &fake_volumes).is_err());
+    }
+
+    #[test]
     fn a_card_name_is_the_label_for_rules_and_tokens() {
         let mut r = req("/Volumes/Untitled");
         r.destinations = vec![PresetDest::Path(abs("/tmp").into())];
@@ -374,6 +412,7 @@ mod tests {
             ..Default::default()
         }));
         r.card_name = Some("A001".into());
+        r.copies = Some(1);
         let b = resolve(&r, Path::new("/x"), &fake_volumes).unwrap();
         assert_eq!(b.spec.card_name.as_deref(), Some("A001"));
         assert_eq!(b.spec.subfolder, PathBuf::from("CamA/Untitled"));

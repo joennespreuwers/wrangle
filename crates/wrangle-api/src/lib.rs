@@ -29,7 +29,7 @@ use serde_json::Value;
 
 /// The API version this crate implements. Frozen at 1.0.0; afterwards only
 /// additive changes (minor) or fixes (patch).
-pub const API_VERSION: &str = "1.1.0";
+pub const API_VERSION: &str = "1.2.0";
 
 /// The major version of an `x.y.z` string.
 pub fn major(version: &str) -> Option<u64> {
@@ -63,12 +63,22 @@ pub mod code {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub jsonrpc: String,
-    /// Absent for a notification (the daemon sends no reply).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Absent for a notification (the daemon sends no reply). `null` is an
+    /// id like any other: it gets a reply.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub id: Option<Value>,
     pub method: String,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub params: Value,
+}
+
+/// A field that is present is `Some`, even when it is `null`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 /// One reply line (daemon → client).
@@ -163,7 +173,7 @@ methods! {
     /// Pause a running job at the next safe point; it stays resumable.
     JOB_PAUSE = "job.pause" (JobRef) -> Empty;
     /// Continue a paused, interrupted or partial job.
-    JOB_RESUME = "job.resume" (JobRef) -> Started;
+    JOB_RESUME = "job.resume" (ResumeParams) -> Started;
     /// Stop a job for good (a paused one too).
     JOB_CANCEL = "job.cancel" (JobRef) -> Empty;
     /// Recent jobs, most recent first.

@@ -149,6 +149,13 @@ impl<'a> Ctx<'a> {
         self.data.dests[d].reason = Some(reason.clone());
         self.save_dest(d)?;
         self.log("destination_unavailable", &format!("{d}: {reason}"))?;
+        // Live messages name the drive, not only its number.
+        let root = self.data.dests[d].root.display().to_string();
+        let reason = if reason.contains(&root) {
+            reason
+        } else {
+            format!("{root}: {reason}")
+        };
         self.emit(Event::DestinationUnavailable {
             destination: d,
             reason,
@@ -253,7 +260,11 @@ fn prepare(
     }
     if !source_history.roots.is_empty() {
         plan.warnings.push(Warning::SourceHistory {
-            folders: source_history.roots.iter().map(|r| show_rel(r)).collect(),
+            folders: source_history
+                .roots
+                .iter()
+                .map(|r| crate::mhl::show_history(r))
+                .collect(),
             added_algos: added,
         });
     }
@@ -329,6 +340,7 @@ pub fn start(
         fingerprint,
         ..
     } = prepare(spec, journal, opts, on_event)?;
+    let _claim = FolderClaim::take(&plan.roots)?;
 
     let n_dest = plan.roots.len();
     let data = JobData {
@@ -351,6 +363,7 @@ pub fn start(
                 tokens: spec.tokens.clone(),
                 unknown_devices_sign_off: spec.unknown_devices_sign_off.clone(),
                 card_name: spec.card_name.clone(),
+                report_formats: spec.report_formats.clone(),
             },
         },
         dests: plan
@@ -442,11 +455,58 @@ pub fn start(
             ctx.dest_unavailable(d, DestState::Lost, format!("cannot create folders: {e}"))?;
             continue;
         }
+        if merging {
+            // An earlier run into this folder that stopped mid-write left
+            // temp files; this job holds the folder now, so they go.
+            remove_temp_files(&mut ctx, d);
+        }
         record_devices(&mut ctx, d)?;
     }
 
     drive(&mut ctx, &scan)?;
     finish(ctx, &scan, plan.warnings)
+}
+
+/// The card folders that running jobs write into, in this process (the
+/// daemon runs every job). Two jobs must never write into one folder at the
+/// same time: one would take the other's files for its own.
+static IN_USE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Holds card folders for one running job; released on drop.
+pub(crate) struct FolderClaim(Vec<PathBuf>);
+
+impl FolderClaim {
+    pub(crate) fn take(roots: &[PathBuf]) -> Result<FolderClaim, PreflightError> {
+        let mut held = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = roots.iter().find(|r| held.contains(r)) {
+            return Err(PreflightError::InUse(r.clone()));
+        }
+        held.extend(roots.iter().cloned());
+        Ok(FolderClaim(roots.to_vec()))
+    }
+}
+
+impl Drop for FolderClaim {
+    fn drop(&mut self) {
+        let mut held = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        for r in &self.0 {
+            if let Some(i) = held.iter().position(|x| x == r) {
+                held.swap_remove(i);
+            }
+        }
+    }
+}
+
+/// Where the card or a destination drive of a job is mounted now, when that
+/// is not where it was when the job ran (a card that came back as
+/// `NO NAME 1`, a drive in another dock). Used by [`resume_moved`].
+#[derive(Debug, Clone, Default)]
+pub struct Moved {
+    /// The card's new mount path.
+    pub source: Option<PathBuf>,
+    /// `(destination index, new parent folder)`: the folder that holds the
+    /// card folder, as given to `offload -d`. The card folder keeps its name.
+    pub dests: Vec<(usize, PathBuf)>,
 }
 
 /// Resumes a paused, interrupted or partial job from its journal.
@@ -456,25 +516,84 @@ pub fn resume(
     opts: &RunOptions,
     on_event: &mut dyn FnMut(&Event),
 ) -> Result<JobReport, JobError> {
-    let data = journal
+    resume_moved(job_id, journal, opts, &Moved::default(), on_event)
+}
+
+/// [`resume`] for a job whose card or drives are now at other paths. The
+/// card must still be the same card (same files, same sizes); copies already
+/// on a moved drive are read again before they count, like on any resume.
+pub fn resume_moved(
+    job_id: &str,
+    journal: &mut Journal,
+    opts: &RunOptions,
+    moved: &Moved,
+    on_event: &mut dyn FnMut(&Event),
+) -> Result<JobReport, JobError> {
+    let mut data = journal
         .load(job_id)?
         .ok_or_else(|| JobError::NotFound(job_id.to_string()))?;
-    if data.job.phase == JobPhase::Cancelled {
-        return Err(JobError::CannotResume("the job was cancelled".into()));
+    if let Some(why) = data.why_not_resumable() {
+        return Err(JobError::CannotResume(why));
     }
+    if let Some(src) = &moved.source {
+        // The card keeps the name it had: its folders and reports are named
+        // after it, not after the path it came back at (`NO NAME 1`).
+        if data.job.options.card_name.is_none() {
+            data.job.options.card_name = data
+                .job
+                .source
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+        }
+        data.job.source = std::fs::canonicalize(src).map_err(|e| {
+            JobError::CannotResume(format!("source {} is not available ({e})", src.display()))
+        })?;
+    }
+    for (d, parent) in &moved.dests {
+        let n = data.dests.len();
+        let row = data.dests.get_mut(*d).ok_or_else(|| {
+            JobError::CannotResume(format!(
+                "the job has {n} destination(s); there is no destination {}",
+                d + 1
+            ))
+        })?;
+        let parent = std::fs::canonicalize(parent).map_err(|e| {
+            JobError::CannotResume(format!("{} is not available ({e})", parent.display()))
+        })?;
+        let name = row
+            .root
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        row.root = parent.join(name);
+        row.parent = parent;
+    }
+    let roots: Vec<PathBuf> = data.dests.iter().map(|d| d.root.clone()).collect();
+    let _claim = FolderClaim::take(&roots)?;
 
     on_event(&Event::Stage { stage: Stage::Scan });
     let scan = scan::scan(&data.job.source, &data.job.ignore).map_err(|e| {
         JobError::CannotResume(format!(
-            "source {} is not available ({e}); re-insert the card",
+            "source {} is not available ({e}); re-insert the card, or if it is mounted \
+             at another path now, resume with --source <path>",
             data.job.source.display()
         ))
     })?;
     if scan::fingerprint(&scan.files) != data.job.fingerprint {
         return Err(JobError::CannotResume(format!(
-            "{} is not the same card: its contents changed since the job started",
+            "{} is not the card this job copied: its files changed since the job started. \
+             Insert that card to resume, or start a new offload for this one",
             data.job.source.display()
         )));
+    }
+    // Same card: keep the new paths.
+    if moved.source.is_some() {
+        journal.set_source(&data.job.id, &data.job.source)?;
+        journal.set_options(&data.job.id, &data.job.options)?;
+    }
+    for (d, _) in &moved.dests {
+        let r = &data.dests[*d];
+        journal.move_dest(&data.job.id, *d, &r.parent, &r.root)?;
     }
     let total: u64 = scan.files.iter().map(|f| f.size).sum();
     on_event(&Event::Scanned {
@@ -506,8 +625,22 @@ pub fn resume(
 
     for d in 0..ctx.data.dests.len() {
         let root = ctx.data.dests[d].root.clone();
+        // The drive is there but the card folder isn't: the job stopped
+        // before creating it (or someone removed it). Create it and copy.
+        let parent = &ctx.data.dests[d].parent;
+        if !ctx.opts.io.is_present(&root)
+            && ctx.opts.io.is_present(parent)
+            && root.symlink_metadata().is_err()
+        {
+            let _ = std::fs::create_dir(&root);
+        }
         if !ctx.opts.io.is_present(&root) {
-            let reason = format!("{} is not connected", root.display());
+            let reason = format!(
+                "{} is not connected; if the drive is mounted at another path now, \
+                 resume with --dest {}=<path>",
+                root.display(),
+                d + 1
+            );
             if ctx.data.dests[d].state == DestState::Active {
                 ctx.dest_unavailable(d, DestState::Lost, reason)?;
             } else {
@@ -526,11 +659,10 @@ pub fn resume(
         for x in &scan.dirs {
             let _ = std::fs::create_dir_all(root.join(x));
         }
-        remove_temp_files(&root);
+        remove_temp_files(&mut ctx, d);
         reconcile_dest(&mut ctx, d)?;
-        if ctx.data.dests[d].devices.is_empty() {
-            record_devices(&mut ctx, d)?;
-        }
+        // The drive at this path now: it may not be the one of the first run.
+        record_devices(&mut ctx, d)?;
     }
 
     drive(&mut ctx, &scan)?;
@@ -560,16 +692,36 @@ pub(crate) fn device_label(d: &wrangle_io::PhysicalDevice) -> String {
     }
 }
 
-/// Brings one destination's journal state in line with what is on disk after
-/// a crash. Files the journal has as `pending`/`writing` and that exist were
-/// renamed into place by this job (the rename never replaces), so they are
-/// ours. Files that were there before the job (merge) are never touched.
+/// Brings one destination's journal state in line with what is on disk now.
+///
+/// Nothing the journal says about the destination is trusted across a stop:
+/// the drive at this path may be another one (shuttles and card folders
+/// share names), and files may have changed. So:
+/// - `verified` copies are read and checked again before they count, and
+///   left alone if they no longer match;
+/// - a file at a `pending`/`writing` path is never deleted: it may be ours
+///   (renamed just before a crash) or not. It is checked against the card
+///   like a file that was there at the start of a merge, and left alone if
+///   it differs;
+/// - write errors are retried.
 fn reconcile_dest(ctx: &mut Ctx, d: usize) -> Result<(), JobError> {
     let root = ctx.data.dests[d].root.clone();
+    let mut recheck = false;
     for i in 0..ctx.data.files.len() {
         let final_path = root.join(&ctx.data.files[i].rel);
         let exists = final_path.symlink_metadata().is_ok();
         let fd = &mut ctx.data.files[i].dests[d];
+        if exists && fd.state == FdState::Verified {
+            // Checked like a file that was there before: if it no longer
+            // matches, it is reported and left alone, never replaced (on a
+            // swapped drive it is someone else's file).
+            fd.state = FdState::Written;
+            fd.preexisting = true;
+            fd.hash = None;
+            recheck = true;
+            ctx.save_file(i, &[d])?;
+            continue;
+        }
         if fd.preexisting {
             // Gone since the job started (or moved away after it failed as
             // a different file): copy it like any other file.
@@ -588,11 +740,20 @@ fn reconcile_dest(ctx: &mut Ctx, d: usize) -> Result<(), JobError> {
             continue;
         }
         let changed = match fd.state {
-            // Interrupted mid-write; may have been renamed just before the
-            // crash without the journal knowing. Start over.
+            // Not ours as far as the journal knows: check it, never delete it.
             FdState::Writing | FdState::Pending if exists => {
-                let _ = std::fs::remove_file(&final_path);
+                fd.state = FdState::Written;
+                fd.preexisting = true;
+                fd.hash = None;
+                fd.error = None;
+                true
+            }
+            // A write error (not a different file at the destination: those
+            // are `preexisting`): try again.
+            FdState::Failed if !exists => {
                 fd.state = FdState::Pending;
+                fd.error = None;
+                fd.attempts = 0;
                 true
             }
             FdState::Writing => {
@@ -612,25 +773,23 @@ fn reconcile_dest(ctx: &mut Ctx, d: usize) -> Result<(), JobError> {
             ctx.save_file(i, &[d])?;
         }
     }
+    // The MHL describes files that are checked again: write it again once
+    // they pass, so the history matches what is on the drive now.
+    if recheck && !ctx.data.dests[d].mhl.is_empty() {
+        ctx.data.dests[d].mhl.clear();
+        ctx.save_dest(d)?;
+    }
     Ok(())
 }
 
-/// Deletes leftover `.<name>.wrangle-part` temp files under `dir`.
-fn remove_temp_files(dir: &Path) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        let Ok(ft) = e.file_type() else { continue };
-        if ft.is_dir() {
-            remove_temp_files(&p);
-        } else if ft.is_file() {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') && name.ends_with(".wrangle-part") {
-                let _ = std::fs::remove_file(&p);
-            }
+/// Deletes this job's leftover temp files (`.<hash>.wrangle-part`) on one
+/// destination. Temp files of other jobs writing into the same folder are
+/// left alone.
+fn remove_temp_files(ctx: &mut Ctx, d: usize) {
+    let root = ctx.data.dests[d].root.clone();
+    for f in &ctx.data.files {
+        if matches!(f.dests[d].state, FdState::Pending | FdState::Writing) {
+            let _ = std::fs::remove_file(crate::copy::temp_name(&root.join(&f.rel)));
         }
     }
 }

@@ -15,6 +15,36 @@ pub fn human(bytes: f64) -> String {
     format!("{v:.1} {}", U[i])
 }
 
+/// How copies were read back past the cache, in the OS's own terms.
+pub fn bypass_text(b: &[wrangle_api::CacheBypass]) -> String {
+    use wrangle_api::CacheBypass as C;
+    let mut names: Vec<&str> = b
+        .iter()
+        .map(|x| match x {
+            C::NoCache => "F_NOCACHE",
+            C::DirectIo => "O_DIRECT",
+            C::FadviseFallback => "posix_fadvise, weaker",
+            C::NoBuffering => "FILE_FLAG_NO_BUFFERING",
+        })
+        .collect();
+    names.dedup();
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// How a destination's files were flushed to the drive.
+pub fn sync_text(s: Option<wrangle_api::SyncMethod>) -> &'static str {
+    match s {
+        Some(wrangle_api::SyncMethod::FullFsync) => "F_FULLFSYNC",
+        Some(wrangle_api::SyncMethod::Fsync) => "fsync",
+        Some(wrangle_api::SyncMethod::FlushFileBuffers) => "FlushFileBuffers",
+        None => "not flushed",
+    }
+}
+
 pub fn print_reports(written: &[wrangle_api::ReportWritten], json: bool) {
     let ok: Vec<_> = written.iter().filter(|w| w.error.is_none()).collect();
     let mut dirs: Vec<&std::path::Path> = ok.iter().filter_map(|w| w.path.parent()).collect();
@@ -41,10 +71,10 @@ pub fn print_summary(report: &JobReport) {
     if !report.timings.copy.is_zero() {
         let _ = writeln!(
             out,
-            "copy   {:.1}s  verify {:.1}s  (this run; cache bypass: {:?})",
+            "copy   {:.1}s  verify {:.1}s  (this run; read back with {})",
             secs(report.timings.copy),
             report.timings.verify.as_secs_f64(),
-            report.cache_bypass
+            bypass_text(&report.cache_bypass)
         );
     }
     if report.algos.len() > 1 {
@@ -62,14 +92,20 @@ pub fn print_summary(report: &JobReport) {
             DestinationState::Lost => format!("  LOST ({})", d.reason.as_deref().unwrap_or("")),
             DestinationState::Full => format!("  FULL ({})", d.reason.as_deref().unwrap_or("")),
         };
+        let flush = match d.sync_method {
+            Some(wrangle_api::SyncMethod::FullFsync) => "  flushed to the drive (F_FULLFSYNC)",
+            Some(wrangle_api::SyncMethod::Fsync) => "  flushed (fsync)",
+            Some(wrangle_api::SyncMethod::FlushFileBuffers) => "  flushed (FlushFileBuffers)",
+            None => "",
+        };
         let _ = writeln!(
             out,
-            "  dest {i}: {}  verified {}/{}  failed {}  flush {:?}{state}",
+            "  destination {}: {}  verified {}/{}  failed {}{flush}{state}",
+            i + 1,
             d.root.display(),
             d.verified_files,
             report.files.len(),
             d.failed_files,
-            d.sync_method
         );
         let present = report
             .files

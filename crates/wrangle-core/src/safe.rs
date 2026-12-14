@@ -50,8 +50,17 @@ fn count_devices(
     let mut reasons = Vec::new();
     let mut counted: Vec<(usize, &DeviceSet)> = Vec::new();
     let mut unknown = false;
+    // Without the card's device, no copy is known not to be on the card.
+    if source_devices.is_none() && !signed {
+        reasons.push(
+            "the card's physical device could not be identified, so no copy is known to be \
+             on another drive"
+                .to_string(),
+        );
+        return (Vec::new(), true, reasons);
+    }
     for &d in complete {
-        let name = format!("destination {d}");
+        let name = format!("destination {}", d + 1);
         let set = match devices.get(d).and_then(|s| s.as_ref()) {
             Some(set) => set,
             None if signed => &empty,
@@ -63,6 +72,13 @@ fn count_devices(
             }
         };
         unknown |= set.has_unknown();
+        if set.has_unknown() && !signed {
+            reasons.push(format!(
+                "{name}: its physical drive can't be identified, so it may be the card's own \
+                 drive or the drive of another copy"
+            ));
+            continue;
+        }
         if let Some(src) = source_devices {
             if same_device(src, set, signed) {
                 reasons.push(format!(
@@ -90,13 +106,11 @@ fn count_devices(
 /// identity is taken to be its own drive: two sets are the same only if they
 /// share a device that was positively identified.
 fn same_device(a: &DeviceSet, b: &DeviceSet, signed: bool) -> bool {
-    if !signed {
-        return same_physical(a, b);
+    if signed {
+        wrangle_io::same_physical_signed(a, b)
+    } else {
+        same_physical(a, b)
     }
-    let known =
-        |s: &DeviceSet| -> DeviceSet { s.iter().filter(|d| d.is_identified()).cloned().collect() };
-    let (ka, kb) = (known(a), known(b));
-    !ka.is_empty() && !kb.is_empty() && same_physical(&ka, &kb)
 }
 
 /// `devices[d]` = destination `d`'s physical devices (`None`: lookup failed).
@@ -156,11 +170,19 @@ pub(crate) fn evaluate(
     if let Err(e) = source_unchanged {
         reasons.push(e);
     }
+    let missing = &ctx.source_history.missing;
+    if !missing.is_empty() {
+        reasons.push(format!(
+            "{} file(s) listed in the card's MHL history are not on the card, e.g. {}",
+            missing.len(),
+            missing[0]
+        ));
+    }
 
     // Destinations that are complete: every file verified, MHL written.
     let mut complete = Vec::new();
     for (d, row) in data.dests.iter().enumerate() {
-        let name = format!("destination {d} ({})", row.root.display());
+        let name = format!("destination {} ({})", d + 1, row.root.display());
         if row.state != DestState::Active {
             let what = match row.state {
                 DestState::Full => "ran out of space",
@@ -188,6 +210,11 @@ pub(crate) fn evaluate(
             reasons.push(format!("{name}: no MHL written"));
             continue;
         }
+        // The journal says written; the drive has the last word.
+        if let Some(m) = row.mhl.iter().find(|m| !row.root.join(m).is_file()) {
+            reasons.push(format!("{name}: its MHL file {m} is missing"));
+            continue;
+        }
         complete.push(d);
     }
 
@@ -200,7 +227,8 @@ pub(crate) fn evaluate(
         let (strict, ..) = count_devices(&complete, source_devices, devices, false);
         for d in counted.iter().filter(|d| !strict.contains(d)) {
             on_sign_off.push(format!(
-                "destination {d} ({})",
+                "destination {} ({})",
+                *d + 1,
                 data.dests[*d].root.display()
             ));
         }

@@ -109,6 +109,7 @@ impl Running {
             let _ = h.join();
         }
         self.daemon.join_workers();
+        self.daemon.let_clients_go(Duration::from_secs(2));
         #[cfg(unix)]
         {
             let _ = std::fs::remove_file(&self.daemon.cfg.endpoint.address);

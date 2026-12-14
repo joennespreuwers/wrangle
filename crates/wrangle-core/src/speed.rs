@@ -80,6 +80,10 @@ enum Op {
 struct State {
     cur: Option<Current>,
     op: Option<(Op, Instant)>,
+    /// Since when a call to the drive has been running, whatever the file's
+    /// size: a drive that stops answering on a small file, a flush, a
+    /// rename or a create is named too.
+    blocked: Option<Instant>,
     /// Finished files, newest last, as far back as the window reaches.
     recent: VecDeque<Work>,
     /// Every finished file.
@@ -88,12 +92,14 @@ struct State {
 
 impl State {
     fn start(&mut self, op: Op, now: Instant) {
+        self.blocked = Some(now);
         if self.cur.is_some() {
             self.op = Some((op, now));
         }
     }
 
     fn end(&mut self, bytes: u64, now: Instant, window: Duration) {
+        self.blocked = None;
         let Some((_, since)) = self.op.take() else {
             return;
         };
@@ -109,6 +115,7 @@ impl State {
 
     fn file_done(&mut self, ok: bool, window: Duration) {
         self.op = None;
+        self.blocked = None;
         if let Some(c) = self.cur.take().filter(|_| ok) {
             self.all.add(c.total);
             self.recent.push_back(c.total);
@@ -117,6 +124,20 @@ impl State {
     }
 
     fn check(&self, p: &SlowDrive, now: Instant) -> Option<Slow> {
+        // Calls the rate below doesn't time (small files, create, rename):
+        // named once one has run for a whole window. A timed call (a large
+        // file's write or flush) is judged by its rate instead, so a long
+        // but working flush isn't called a hang.
+        if self.op.is_none()
+            && self
+                .blocked
+                .is_some_and(|since| now.saturating_duration_since(since) >= p.window)
+        {
+            return Some(Slow {
+                bytes_per_sec: 0.0,
+                usual: None,
+            });
+        }
         let mut w = Work::default();
         if let Some(c) = &self.cur {
             if let Some((op, since)) = self.op {
@@ -207,6 +228,15 @@ impl Meter {
 
     /// `ok`: the whole file was moved, so it says something about the
     /// drive's usual speed.
+    /// Times a call that moves no data (create, rename): only to notice a
+    /// drive that stops answering.
+    pub fn call<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.st().blocked = Some(Instant::now());
+        let r = f();
+        self.st().blocked = None;
+        r
+    }
+
     pub fn end_file(&self, ok: bool) {
         self.st().file_done(ok, self.policy.window);
     }
@@ -345,6 +375,20 @@ mod tests {
             s.st.file_done(true, s.p.window);
             assert_eq!(s.check(), None);
         }
+    }
+
+    #[test]
+    fn a_call_that_never_returns_is_named_on_small_files() {
+        let mut s = Sim::new();
+        // A small file: not timed by rate.
+        s.st.cur = None;
+        s.st.start(Op::Chunk, s.now);
+        s.now += s.p.window - Duration::from_secs(1);
+        assert_eq!(s.check(), None);
+        s.now += Duration::from_secs(1);
+        assert_eq!(s.check().map(|x| x.bytes_per_sec), Some(0.0));
+        s.st.end(0, s.now, s.p.window);
+        assert_eq!(s.check(), None);
     }
 
     #[test]

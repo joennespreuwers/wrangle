@@ -115,9 +115,16 @@ pub fn bench(c: &mut Client, a: BenchArgs, json: bool) -> ExitCode {
                         r.verify_secs, r.verify_mb_s
                     );
                 }
+                let sync: Vec<&str> = r
+                    .sync
+                    .iter()
+                    .map(|s| crate::render::sync_text(*s))
+                    .collect();
                 println!(
-                    "result: {}; cache bypass {:?}; flush {:?}",
-                    r.outcome, r.cache_bypass, r.sync
+                    "result: {}; read back with {}; flushed with {}",
+                    r.outcome,
+                    crate::render::bypass_text(&r.cache_bypass),
+                    sync.join(", ")
                 );
                 if a.keep {
                     println!("kept:");

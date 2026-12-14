@@ -318,3 +318,36 @@ fn many_small_files() {
     assert_eq!(r.outcome, Outcome::Verified);
     assert_eq!(r.files.len(), 1504);
 }
+
+/// A destination that holds the source somewhere below it is not nested:
+/// the card folder lands next to it, not inside it.
+#[test]
+fn a_destination_above_the_source_is_allowed() {
+    let f = fixture();
+    let dump = f.d1.join("dump");
+    fs::create_dir(&dump).unwrap();
+    let src = dump.join("A001");
+    fs::rename(&f.src, &src).unwrap();
+    let s = JobSpec::new(&src, vec![f.d1.clone(), f.d2.clone()]);
+    let r = wrangle_core::run(&s, &mut |_| {}).expect("not refused");
+    assert_ne!(r.outcome, Outcome::Failed);
+    assert!(f.d1.join("A001/zero.bin").exists());
+}
+
+/// macOS firmlinks: `/System/Volumes/Data/<path>` is the same folder as
+/// `<path>`, and canonicalize keeps both. Identity catches it.
+#[cfg(target_os = "macos")]
+#[test]
+fn one_folder_under_two_paths_is_a_duplicate_destination() {
+    let f = fixture();
+    let real = fs::canonicalize(&f.d1).unwrap();
+    let other = Path::new("/System/Volumes/Data").join(real.strip_prefix("/").unwrap());
+    if !other.is_dir() {
+        return; // no firmlink for this temp folder
+    }
+    let s = JobSpec::new(&f.src, vec![real, other]);
+    assert!(matches!(
+        wrangle_core::run(&s, &mut |_| {}),
+        Err(JobError::Preflight(PreflightError::DuplicateDestination(_)))
+    ));
+}

@@ -6,7 +6,7 @@ use crate::scan::Scan;
 use crate::{ExistingFolder, JobSpec};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use wrangle_io::{same_physical, DeviceSet, FsType, PhysicalDevice};
 
@@ -33,7 +33,11 @@ pub enum PreflightError {
         path: PathBuf,
         error: std::io::Error,
     },
-    #[error("not enough free space on the volume holding {path}: need {need} bytes, have {have}")]
+    #[error(
+        "not enough free space on the volume holding {path}: need {}, have {} ({need} and {have} bytes)",
+        human_bytes(*need),
+        human_bytes(*have)
+    )]
     NoSpace { path: PathBuf, need: u64, have: u64 },
     #[error("names on the source cannot be stored on {dest} ({fs}):\n{details}")]
     IllegalNames {
@@ -51,8 +55,15 @@ pub enum PreflightError {
     },
     #[error("cannot merge into {path}: {reason}")]
     MergeConflict { path: PathBuf, reason: String },
+    #[error("another job is writing into {0} right now; wait for it, or give this card its own folder with --name")]
+    InUse(PathBuf),
     #[error("bad destination subfolder {0:?}: it must be a relative path of plain folder names")]
     BadSubfolder(PathBuf),
+    #[error(
+        "names on the card cannot be recorded in an ASC MHL file (XML cannot hold \
+         them), so the card could never be proven copied:\n{0}\nRename them on the card first"
+    )]
+    UnrecordableNames(String),
     #[error("the source's MHL history cannot be read: {0}")]
     SourceHistory(String),
     #[error("cannot read destination {path}: {error}")]
@@ -80,8 +91,10 @@ impl PreflightError {
             PreflightError::NameCollisions { .. } => "name_collisions",
             PreflightError::TooLarge { .. } => "too_large",
             PreflightError::MergeConflict { .. } => "merge_conflict",
+            PreflightError::InUse(_) => "in_use",
             PreflightError::BadSubfolder(_) => "bad_subfolder",
             PreflightError::SourceHistory(_) => "source_history",
+            PreflightError::UnrecordableNames(_) => "unrecordable_names",
             PreflightError::Io { .. } => "io",
         }
     }
@@ -124,8 +137,16 @@ pub enum Warning {
     },
     /// Symlinks on the source are not followed or copied.
     SymlinksSkipped { count: usize },
+    /// Sockets, FIFOs or device files on the source: not copied.
+    SpecialFilesSkipped {
+        count: usize,
+        examples: Vec<PathBuf>,
+    },
     /// Zero-byte files are often a camera fault (plan §5.2).
     ZeroByteFiles { count: usize },
+    /// The source holds no files to copy (all ignored, or nothing there):
+    /// often the wrong folder, or a card that did not mount fully.
+    EmptySource { ignored: usize },
     /// The card folder already exists on a destination: Wrangle copies into
     /// it, re-hashing the files already there instead of trusting them.
     Merging {
@@ -141,6 +162,44 @@ pub(crate) struct Plan {
     /// Empty when the destination folder is new.
     pub preexisting: Vec<Vec<bool>>,
     pub warnings: Vec<Warning>,
+}
+
+/// `1.23 GB` (decimal units, like Finder and drive labels).
+fn human_bytes(bytes: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1000.0 && i < U.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.2} {}", U[i])
+    }
+}
+
+/// A folder's identity (device, inode): the same for every path to it.
+#[cfg(unix)]
+fn file_id(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// True when `inner` (or the part of it that exists) is `outer` or inside
+/// it, by identity.
+fn within(inner: &Path, outer: &Path) -> bool {
+    let Some(o) = file_id(outer) else {
+        return false;
+    };
+    inner.ancestors().any(|a| file_id(a) == Some(o))
 }
 
 fn canon(p: &Path) -> Result<PathBuf, PreflightError> {
@@ -176,13 +235,51 @@ pub(crate) fn family(fs: &FsType) -> FsFamily {
     }
 }
 
+/// Names an ASC MHL file can't hold: XML 1.0 has no way to write most
+/// control characters (even escaped), nor a name that isn't Unicode. Such a
+/// card would copy, but its MHL could never be written, so it could never be
+/// SAFE: refuse before anything is written.
+fn unrecordable_names(scan: &Scan) -> Result<(), PreflightError> {
+    let bad_char = |c: char| {
+        (c < '\u{20}' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{FFFE}' | '\u{FFFF}')
+    };
+    let bad: Vec<String> = scan
+        .files
+        .iter()
+        .map(|f| &f.rel)
+        .chain(scan.dirs.iter())
+        .filter_map(|p| match p.to_str() {
+            None => Some(format!("  {}: not valid Unicode", names::shown(p))),
+            Some(s) => s.chars().find(|&c| bad_char(c)).map(|c| {
+                format!(
+                    "  {}: contains control character U+{:04X}",
+                    names::shown(p),
+                    c as u32
+                )
+            }),
+        })
+        .collect();
+    if bad.is_empty() {
+        return Ok(());
+    }
+    let n = bad.len();
+    let mut lines: Vec<String> = bad.into_iter().take(10).collect();
+    if n > 10 {
+        lines.push(format!("  … and {} more", n - 10));
+    }
+    Err(PreflightError::UnrecordableNames(lines.join("\n")))
+}
+
 /// Destination name rules, collisions and file size limits (plan §5.1).
+#[allow(clippy::too_many_arguments)]
 fn check_names(
     io: &dyn Io,
     dc: &Path,
     root: &Path,
     subfolder: &Path,
-    card_name: Option<&str>,
+    card_name: &OsStr,
+    given: bool,
+    caseless: bool,
     scan: &Scan,
 ) -> Result<(), PreflightError> {
     let fs = io
@@ -190,13 +287,22 @@ fn check_names(
         .map(|t| family(&t))
         .unwrap_or(FsFamily::Unknown);
     let mut issues = Vec::new();
-    if let Some(n) = card_name {
-        if let Err(problem) = names::check_name(OsStr::new(n), fs) {
-            return Err(PreflightError::BadCardName(format!(
+    // The card's folder name: given with --name, or the card's own (a card
+    // named `CON` or `A:01` can't become a folder on exFAT).
+    if let Err(problem) = names::check_name(card_name, fs) {
+        let n = card_name.to_string_lossy();
+        return Err(PreflightError::BadCardName(if given {
+            format!(
                 "card name {n:?} cannot be used on {} ({fs}): {problem}",
                 dc.display()
-            )));
-        }
+            )
+        } else {
+            format!(
+                "the card's name {n:?} cannot be a folder on {} ({fs}): {problem}; \
+                 give it a name with --name",
+                dc.display()
+            )
+        }));
     }
     for c in subfolder.components() {
         if let Err(problem) = names::check_name(c.as_os_str(), fs) {
@@ -227,7 +333,7 @@ fn check_names(
             details: names::describe_name_issues(&issues, fs),
         });
     }
-    let collisions = names::find_collisions(&rels, fs.usually_case_insensitive());
+    let collisions = names::find_collisions(&rels, caseless);
     if !collisions.is_empty() {
         return Err(PreflightError::NameCollisions {
             dest: dc.to_path_buf(),
@@ -271,6 +377,7 @@ pub(crate) fn preflight(
             .to_owned(),
     };
 
+    unrecordable_names(scan)?;
     if !spec.subfolders.is_empty() && spec.subfolders.len() != spec.destinations.len() {
         return Err(PreflightError::BadSubfolder(PathBuf::from(format!(
             "{} subfolders for {} destinations",
@@ -288,11 +395,26 @@ pub(crate) fn preflight(
         }
     }
     let mut seen: Vec<PathBuf> = Vec::new();
+    let mut seen_ids: Vec<Option<(u64, u64)>> = Vec::new();
     let mut roots = Vec::new();
     // Per volume: (destination, bytes it still needs).
     let mut by_volume: HashMap<u64, Vec<(PathBuf, u64)>> = HashMap::new();
     let mut preexisting = Vec::new();
     let mut warnings = Vec::new();
+
+    // `--existing suffix`: one name on every destination, so the copies of a
+    // card are always found under the same name.
+    let suffixed = (spec.existing == ExistingFolder::Suffix)
+        .then(|| {
+            let parents: Vec<PathBuf> = spec
+                .destinations
+                .iter()
+                .enumerate()
+                .filter_map(|(di, d)| Some(canon(d).ok()?.join(spec.subfolder_for(di))))
+                .collect();
+            free_suffix(&parents, &name)
+        })
+        .flatten();
 
     for (di, d) in spec.destinations.iter().enumerate() {
         let sub = spec.subfolder_for(di);
@@ -300,12 +422,25 @@ pub(crate) fn preflight(
             return Err(PreflightError::DestinationMissing(d.clone()));
         }
         let dc = canon(d)?;
-        if seen.contains(&dc) {
+        // Compared by path and by file identity: one folder can have two
+        // paths that canonicalize differently (macOS firmlinks such as
+        // /System/Volumes/Data/Users/…, bind mounts).
+        let id = file_id(&dc);
+        if seen.contains(&dc) || (id.is_some() && seen_ids.contains(&id)) {
             return Err(PreflightError::DuplicateDestination(d.clone()));
         }
         seen.push(dc.clone());
+        seen_ids.push(id);
         let mut root = dc.join(sub).join(&name);
-        if root.starts_with(&source) || source.starts_with(&dc) {
+        // The card folder must not be inside the source, nor the source
+        // inside the card folder. A destination that merely holds the source
+        // somewhere below it (`/Volumes/RAID` for `/Volumes/RAID/dump/A001`)
+        // is fine.
+        if root.starts_with(&source)
+            || source.starts_with(&root)
+            || within(&root, &source)
+            || within(&source, &root)
+        {
             return Err(PreflightError::Nested {
                 src: source.clone(),
                 dest: d.clone(),
@@ -315,9 +450,11 @@ pub(crate) fn preflight(
         if root.symlink_metadata().is_ok() {
             match spec.existing {
                 ExistingFolder::Fail => return Err(PreflightError::TargetExists(root)),
-                ExistingFolder::Suffix => root = free_suffix(&root),
+                ExistingFolder::Suffix => {
+                    root = root.with_file_name(suffixed.clone().expect("taken name has a suffix"))
+                }
                 ExistingFolder::Merge => {
-                    existing = merge_check(&root, scan)?;
+                    existing = merge_check(&root, scan, &spec.ignore)?;
                     let n = existing.iter().filter(|&&e| e).count();
                     warnings.push(Warning::Merging {
                         root: root.clone(),
@@ -334,8 +471,17 @@ pub(crate) fn preflight(
             .map(|(_, f)| f.size)
             .sum();
         preexisting.push(existing);
-        check_names(io, &dc, &root, sub, spec.card_name.as_deref(), scan)?;
-        probe_writable(&dc)?;
+        let caseless = probe_writable(&dc)?;
+        check_names(
+            io,
+            &dc,
+            &root,
+            sub,
+            &name,
+            spec.card_name.is_some(),
+            caseless,
+            scan,
+        )?;
         let vol = wrangle_io::volume_id(&dc).map_err(|error| PreflightError::Io {
             path: d.clone(),
             error,
@@ -424,9 +570,20 @@ pub(crate) fn preflight(
             }
         }
     }
+    if !scan.special.is_empty() {
+        warnings.push(Warning::SpecialFilesSkipped {
+            count: scan.special.len(),
+            examples: scan.special.iter().take(3).cloned().collect(),
+        });
+    }
     if !scan.symlinks.is_empty() {
         warnings.push(Warning::SymlinksSkipped {
             count: scan.symlinks.len(),
+        });
+    }
+    if scan.files.iter().all(|f| crate::mhl::in_ascmhl(&f.rel)) {
+        warnings.push(Warning::EmptySource {
+            ignored: scan.ignored.len(),
         });
     }
     let zero = scan.files.iter().filter(|f| f.size == 0).count();
@@ -440,25 +597,70 @@ pub(crate) fn preflight(
     })
 }
 
-/// `<card>_2`, `<card>_3`, … : the first name that doesn't exist.
-fn free_suffix(root: &Path) -> PathBuf {
-    let name = root.file_name().unwrap_or_default().to_string_lossy();
+/// `None` when `name` is free in every parent; otherwise `<card>_2`,
+/// `<card>_3`, … : the first name free in all of them.
+fn free_suffix(parents: &[PathBuf], name: &OsStr) -> Option<OsString> {
+    let free = |n: &OsStr| {
+        parents
+            .iter()
+            .all(|p| p.join(n).symlink_metadata().is_err())
+    };
+    if free(name) {
+        return None;
+    }
+    let base = name.to_string_lossy();
     (2..)
-        .map(|n| root.with_file_name(format!("{name}_{n}")))
-        .find(|p| p.symlink_metadata().is_err())
-        .expect("a free name")
+        .map(|n| OsString::from(format!("{base}_{n}")))
+        .find(|n| free(n))
 }
 
 /// Merging into an existing card folder: which scanned files are already
 /// there. Refuses when something on the destination has the wrong type (a
-/// folder where the card has a file, or the reverse).
-fn merge_check(root: &Path, scan: &Scan) -> Result<Vec<bool>, PreflightError> {
+/// folder where the card has a file, or the reverse), and when the folder
+/// holds another card: a file this card doesn't have, or one of a different
+/// size. Cards that mount with the same name (`Untitled`, `NO NAME`,
+/// `EOS_DIGITAL`) must never end up in one folder.
+fn merge_check(root: &Path, scan: &Scan, ignore: &[String]) -> Result<Vec<bool>, PreflightError> {
     let conflict = |path: PathBuf, reason: &str| PreflightError::MergeConflict {
         path,
         reason: reason.to_string(),
     };
     if !root.is_dir() {
         return Err(conflict(root.to_path_buf(), "it is not a folder"));
+    }
+    let there = crate::scan::scan(root, ignore)
+        .map_err(|e| conflict(root.to_path_buf(), &format!("cannot read it: {e}")))?;
+    let card: HashMap<&Path, u64> = scan
+        .files
+        .iter()
+        .map(|f| (f.rel.as_path(), f.size))
+        .collect();
+    for f in &there.files {
+        // The MHL history is extended by every offload; temp files are
+        // leftovers of an interrupted copy.
+        let ours = f
+            .rel
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case("ascmhl"))
+            || f.rel
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(".wrangle-part"));
+        if ours {
+            continue;
+        }
+        let other = match card.get(f.rel.as_path()) {
+            None => "is not on this card",
+            Some(&size) if size != f.size => "has a different size on this card",
+            Some(_) => continue,
+        };
+        return Err(conflict(
+            root.to_path_buf(),
+            &format!(
+                "it holds another card: {} {other}. Give this card its own folder \
+                 with --name, or use --existing suffix",
+                f.rel.display()
+            ),
+        ));
     }
     for d in &scan.dirs {
         let p = root.join(d);
@@ -481,21 +683,56 @@ fn merge_check(root: &Path, scan: &Scan) -> Result<Vec<bool>, PreflightError> {
         .collect()
 }
 
-/// Writes and deletes a probe file (plan §5.1).
-fn probe_writable(dir: &Path) -> Result<(), PreflightError> {
-    let p = dir.join(format!(".wrangle-probe-{}", std::process::id()));
+/// Writes and deletes a probe file (plan §5.1). The name is unique per
+/// call, not only per process: the daemon runs the preflights of several
+/// jobs at once, and two jobs to the same drive must not collide on it.
+/// Writes, flushes and removes a small file in `dir`. Returns whether the
+/// folder is case-insensitive (`ABC` finds `abc`), seen on the drive itself
+/// rather than guessed from its file system type (case-sensitive APFS,
+/// casefolded ext4 folders).
+fn probe_writable(dir: &Path) -> Result<bool, PreflightError> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = dir.join(format!(".wrangle-probe-{}-{n}", std::process::id()));
     let err = |error| PreflightError::NotWritable {
         path: dir.to_path_buf(),
         error,
     };
-    // Only ever delete the probe if we created it.
-    let mut w = wrangle_io::DestWriter::create_new(&p).map_err(err)?;
-    let res = w
-        .write_all(b"wrangle write probe")
-        .and_then(|_| w.finish().map(|_| ()));
-    let removed = std::fs::remove_file(&p);
-    res.and(removed).map_err(err)
+    // On its own thread: a drive that doesn't answer must not hold the job
+    // in preflight forever (it then can't even be cancelled).
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Only ever delete the probe if we created it.
+        let res = wrangle_io::DestWriter::create_new(&p).and_then(|mut w| {
+            let res = w
+                .write_all(b"wrangle write probe")
+                .and_then(|_| w.finish().map(|_| ()));
+            let upper = p.with_file_name(
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_uppercase(),
+            );
+            let caseless = upper.symlink_metadata().is_ok();
+            let removed = std::fs::remove_file(&p);
+            res.and(removed).map(|_| caseless)
+        });
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(PROBE_TIMEOUT) {
+        Ok(res) => res.map_err(err),
+        Err(_) => Err(err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "the drive did not answer within {} s; check its connection",
+                PROBE_TIMEOUT.as_secs()
+            ),
+        ))),
+    }
 }
+
+/// How long the write probe waits for a drive.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl std::fmt::Display for Warning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -520,9 +757,22 @@ impl std::fmt::Display for Warning {
              for SAFE TO FORMAT",
             path.display()
         ),
+            Warning::SpecialFilesSkipped { count, examples } => format!(
+                "{count} socket(s), FIFO(s) or device file(s) on the source are not copied: {}",
+                list(examples)
+            ),
             Warning::SymlinksSkipped { count } => {
                 format!("{count} symlink(s) on the source are not followed or copied")
             }
+            Warning::EmptySource { ignored } => format!(
+                "the source has no files to copy{}: check that it is the right folder \
+                 and that the card mounted fully",
+                if *ignored > 0 {
+                    format!(" ({ignored} skipped as system files)")
+                } else {
+                    String::new()
+                }
+            ),
             Warning::ZeroByteFiles { count } => {
                 format!("{count} zero-byte file(s) on the source: often a camera fault, check them")
             }
@@ -589,5 +839,33 @@ impl std::fmt::Display for Warning {
         ),
         };
         f.write_str(&s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two jobs in one daemon preflight the same drive at the same time
+    /// (two card readers, one RAID). The write probe of one must not make
+    /// the other look "not writable" (it used to be named by PID only).
+    #[test]
+    fn concurrent_write_probes_on_one_drive_do_not_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let d = dir.path().to_path_buf();
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    (0..50).try_for_each(|_| probe_writable(&d).map(|_| ()))
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().expect("probe must not fail");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

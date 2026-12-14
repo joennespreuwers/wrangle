@@ -65,6 +65,10 @@ fn find_lists_every_copy_and_survives_reopen() {
 
     // Patterns, case-insensitive; LIKE metacharacters are literal.
     assert_eq!(j.find("*C01?_*", 10).unwrap().len(), 2);
+    // Without a folder, a pattern matches the file name in any folder.
+    assert_eq!(j.find("A003C01?_*.MOV", 10).unwrap().len(), 2);
+    assert_eq!(j.find("CLIPS/A003C012*", 10).unwrap().len(), 1);
+    assert_eq!(j.find("A003C012", 10).unwrap().len(), 1);
     assert_eq!(j.find("A003C0%", 10).unwrap().len(), 0);
     assert_eq!(j.find("nothing", 10).unwrap().len(), 0);
     assert_eq!(j.find("MOV", 1).unwrap().len(), 1, "limit applies to files");

@@ -112,7 +112,9 @@ fn make_image() -> Image {
             "-size",
             "64m",
             "-fs",
-            "MS-DOS FAT32",
+            // WRANGLE_CACHE_TEST_FS picks another file system (e.g. ExFAT,
+            // HFS+); FAT32 by default.
+            &std::env::var("WRANGLE_CACHE_TEST_FS").unwrap_or_else(|_| "MS-DOS FAT32".into()),
             "-volname",
             "WRTEST",
         ])

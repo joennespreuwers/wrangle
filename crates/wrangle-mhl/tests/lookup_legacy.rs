@@ -64,7 +64,7 @@ fn verified_and_failed_actions_and_renames() {
 
     // A changed file gets "failed" against the original.
     write(&root, "C001.mov", b"two");
-    let value = hasher(&local_path(&root, "C001.mov"), "xxh64")
+    let value = hasher(&local_path(&root, "C001.mov").unwrap(), "xxh64")
         .unwrap()
         .unwrap();
     assert_eq!(h.classify("C001.mov", "xxh64", &value), HashAction::Failed);

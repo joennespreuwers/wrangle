@@ -124,6 +124,8 @@ enum Fault {
     /// Rewrite the source file (same size, new mtime) as it is opened: a
     /// recorder still writing.
     ModifyAfterOpen,
+    /// The final flush (`F_FULLFSYNC`/`fsync`) of a written file fails.
+    EioFlush,
 }
 
 impl Fault {
@@ -175,11 +177,16 @@ struct Device {
     slow: Mutex<Option<(u64, Duration)>>,
     full: AtomicBool,
     vanished: AtomicBool,
+    /// While set, every transfer blocks: a drive that stops responding.
+    hang: AtomicBool,
 }
 
 impl Device {
     /// Accounts `n` bytes; returns the error the device raises, if any.
     fn transfer(&self, n: usize, writing: bool) -> io::Result<()> {
+        while self.hang.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         if self.vanished.load(Ordering::SeqCst) {
             return Err(gone());
         }
@@ -245,6 +252,13 @@ struct FaultIo {
     rules: Vec<Rule>,
     devices: Mutex<HashMap<String, Arc<Device>>>,
     fired: AtomicU32,
+    /// (device, file, how many renames to fail): EIO on the no-replace
+    /// rename of a matching file.
+    rename_fail: Mutex<Vec<(&'static str, &'static str, u32)>>,
+    /// Called on every open: (path, reading). Lets a scenario act at an
+    /// exact point of the job (modify the card, pause, ...).
+    #[allow(clippy::type_complexity)]
+    hook: Mutex<Option<Box<dyn Fn(&Path, bool) + Send + Sync>>>,
 }
 
 impl FaultIo {
@@ -254,6 +268,8 @@ impl FaultIo {
             rules,
             devices: Mutex::new(HashMap::new()),
             fired: AtomicU32::new(0),
+            rename_fail: Mutex::new(Vec::new()),
+            hook: Mutex::new(None),
         })
     }
     fn device_name(&self, p: &Path) -> String {
@@ -301,6 +317,9 @@ impl FaultIo {
 
 impl Io for FaultIo {
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadFile>> {
+        if let Some(h) = &*self.hook.lock().unwrap() {
+            h(path, true);
+        }
         let dev = self.dev_of(path);
         dev.check()?;
         let faults = self.faults_for(path, true);
@@ -326,6 +345,9 @@ impl Io for FaultIo {
         }))
     }
     fn create_new(&self, path: &Path) -> io::Result<Box<dyn WriteFile>> {
+        if let Some(h) = &*self.hook.lock().unwrap() {
+            h(path, false);
+        }
         let dev = self.dev_of(path);
         dev.check()?;
         Ok(Box::new(FaultWrite {
@@ -337,6 +359,14 @@ impl Io for FaultIo {
     }
     fn rename_noreplace(&self, a: &Path, b: &Path) -> io::Result<()> {
         self.dev_of(b).check()?;
+        let dev = self.device_name(b);
+        let name = b.to_string_lossy().into_owned();
+        for (d, file, left) in self.rename_fail.lock().unwrap().iter_mut() {
+            if *d == dev && name.contains(*file) && *left > 0 {
+                *left -= 1;
+                return Err(eio());
+            }
+        }
         RealIo.rename_noreplace(a, b)
     }
     fn sync_dir(&self, d: &Path) -> io::Result<()> {
@@ -462,6 +492,9 @@ impl WriteFile for FaultWrite {
     }
     fn finish(self: Box<Self>) -> io::Result<SyncMethod> {
         self.dev.check()?;
+        if self.faults.iter().any(|f| matches!(f, Fault::EioFlush)) {
+            return Err(eio());
+        }
         self.inner.finish()
     }
 }
@@ -528,9 +561,16 @@ fn assert_invariant(f: &Fixture, r: &JobReport) {
         let source = fs::read(f.src.join(&file.path)).unwrap();
         for (d, df) in file.destinations.iter().enumerate() {
             if df.status == DestStatus::Verified {
-                let copy = fs::read(r.destinations[d].root.join(&file.path)).unwrap_or_default();
+                let at = r.destinations[d].root.join(&file.path);
+                let copy = fs::read(&at).unwrap_or_default();
+                // A copied history's chain only grows (new generations).
+                let grown = wrangle_core::chain_grew_from(
+                    Path::new(&file.path),
+                    &f.src.join(&file.path),
+                    &at,
+                );
                 assert!(
-                    copy == source,
+                    copy == source || grown,
                     "FALSE VERIFIED: {} on destination {d} differs from the source\n{}",
                     file.path,
                     ctx()
@@ -1042,7 +1082,7 @@ fn destination_unplugged_during_readback_is_lost() {
     assert!(
         reasons
             .iter()
-            .any(|r| r.starts_with("destination 1 (") && r.contains(") dropped out: ")),
+            .any(|r| r.starts_with("destination 2 (") && r.contains(") dropped out: ")),
         "{reasons:?}"
     );
 
@@ -1231,6 +1271,541 @@ fn random_fault_sweep_never_claims_false_verified_or_safe() {
                 io.device(d).heal();
             }
             resume(&f, &r.report.job_id, &io);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Review (Maya): faults the scenarios above did not reach.
+//
+// Regression tests for the defects found. One known limit stays ignored:
+// a copied `ascmhl` history grows when the new generation is written.
+// ---------------------------------------------------------------------------
+
+/// Runs a job on its own thread; returns `None` if it has not finished
+/// within `deadline` (after `act` ran). `release` runs afterwards in any case
+/// so the thread can end.
+fn run_with_deadline(
+    f: &Fixture,
+    s: JobSpec,
+    io: &Arc<FaultIo>,
+    act: impl FnOnce(&wrangle_core::JobControl),
+    deadline: Duration,
+    release: impl FnOnce(),
+) -> Option<JobReport> {
+    let o = opts(io);
+    let control = o.control.clone();
+    let j = f.j.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = std::thread::spawn(move || {
+        let r = wrangle_core::start(&s, &mut Journal::open(&j).unwrap(), &o, &mut |_| {});
+        let _ = tx.send(r.map(|r| r.outcome));
+    });
+    act(&control);
+    let got = rx.recv_timeout(deadline).ok();
+    release();
+    let _ = h.join();
+    got.map(|r| {
+        r.expect("job runs");
+        let id = f
+            .journal()
+            .list_jobs(1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .id;
+        f.journal().report(&id).unwrap().unwrap()
+    })
+}
+
+fn file_index(r: &JobReport, suffix: &str) -> usize {
+    r.files
+        .iter()
+        .position(|f| f.path.ends_with(suffix))
+        .unwrap()
+}
+
+/// Sets a journal row by hand: what a crash at an exact point leaves behind.
+fn set_journal_state(f: &Fixture, job: &str, file: usize, dest: usize, state: &str) {
+    let c = rusqlite::Connection::open(&f.j).unwrap();
+    let n = c
+        .execute(
+            "UPDATE file_dest SET state = ?4 WHERE job_id = ?1 AND file_idx = ?2 AND dest_idx = ?3",
+            rusqlite::params![job, file as i64, dest as i64, state],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+fn flip_byte(p: &Path, at: usize) {
+    let mut b = fs::read(p).unwrap();
+    b[at] ^= 0x40;
+    let mtime = fs::metadata(p).unwrap().modified().unwrap();
+    fs::write(p, &b).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(p)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+}
+
+#[test]
+fn resume_after_a_drive_swap_never_trusts_old_verified_states() {
+    // Run 1: SSD_1 verifies completely (MHL written); SSD_2 runs full.
+    let f = fixture();
+    let io = FaultIo::new(&f.base, vec![]).full_at(D2, 400_000);
+    let r1 = start(&f, &f.spec(VerifyMode::SourceDest), &io);
+    assert_eq!(r1.report.outcome, Outcome::Partial);
+    assert!(!r1.report.destinations[0].mhl.is_empty());
+
+    // Between runs a different drive with the same name is mounted where
+    // SSD_1 was (identical shuttle names; card folders such as `Untitled`
+    // or `EOS_DIGITAL` repeat). It holds a different clip under this name.
+    let copy = f.base.join(D1).join("A002").join(CLIPS[2]);
+    flip_byte(&copy, 1000);
+
+    // Resume finishes SSD_2. `resume()` checks the invariant: a `verified`
+    // copy must equal the card. Today SSD_1's rows are trusted as they are
+    // and the card is declared SAFE TO FORMAT.
+    io.device(D2).heal();
+    let r2 =
+        wrangle_core::resume(&r1.report.job_id, &mut f.journal(), &opts(&io), &mut |_| {}).unwrap();
+    let i = file_index(&r2, TARGET);
+    assert!(
+        r2.files[i].destinations[0].status != DestStatus::Verified && !r2.safe_to_format.safe,
+        "FALSE VERIFIED / FALSE SAFE: SSD_1 holds different bytes, yet the clip is {:?} \
+         there and safe = {}",
+        r2.files[i].destinations[0].status,
+        r2.safe_to_format.safe
+    );
+    assert_invariant(&f, &r2);
+}
+
+#[test]
+fn resume_never_deletes_a_file_it_did_not_write() {
+    let f = fixture();
+    let io = FaultIo::new(&f.base, vec![]).full_at(D2, 400_000);
+    let r1 = start(&f, &f.spec(VerifyMode::SourceDest), &io);
+    assert_eq!(r1.report.outcome, Outcome::Partial);
+    let last = CLIPS[3];
+    assert_eq!(
+        r1.file(last).destinations[1].status,
+        DestStatus::Pending,
+        "SSD_2 never got to the last clip"
+    );
+
+    // While paused, a file the job never wrote appears there (another
+    // drive mounted at the same path, or another job merging into it).
+    let foreign = f.base.join(D2).join("A002").join(last);
+    fs::write(&foreign, b"someone else's footage").unwrap();
+
+    io.device(D2).heal();
+    let _ = wrangle_core::resume(&r1.report.job_id, &mut f.journal(), &opts(&io), &mut |_| {});
+    // Expected: left alone (and that copy reported as a conflict), as merge
+    // does for files that were there at the start.
+    assert_eq!(
+        fs::read(&foreign).unwrap(),
+        b"someone else's footage",
+        "resume deleted a file this job never wrote"
+    );
+}
+
+#[test]
+fn a_hung_destination_does_not_block_pause_while_copying() {
+    let f = fixture();
+    let io = FaultIo::new(&f.base, vec![]);
+    let dev = io.device(D1);
+    {
+        let dev = Arc::clone(&dev);
+        *io.hook.lock().unwrap() = Some(Box::new(move |p, reading| {
+            if !reading
+                && p.to_string_lossy().contains(&format!("{D1}/"))
+                && p.to_string_lossy().contains(TARGET)
+            {
+                dev.hang.store(true, Ordering::SeqCst);
+            }
+        }));
+    }
+    let report = run_with_deadline(
+        &f,
+        f.spec(VerifyMode::SourceDest),
+        &io,
+        |c| {
+            std::thread::sleep(Duration::from_millis(1500));
+            c.pause();
+        },
+        Duration::from_secs(10),
+        || dev.hang.store(false, Ordering::SeqCst),
+    );
+    let r = report.expect("pause not honoured within 10 s of the request: the job is stuck");
+    assert_invariant(&f, &r);
+}
+
+#[test]
+fn a_hung_destination_does_not_block_cancel_while_verifying() {
+    let f = fixture();
+    let io = FaultIo::new(&f.base, vec![]);
+    let dev = io.device(D2);
+    {
+        let dev = Arc::clone(&dev);
+        *io.hook.lock().unwrap() = Some(Box::new(move |p, reading| {
+            if reading && p.to_string_lossy().contains(&format!("{D2}/")) {
+                dev.hang.store(true, Ordering::SeqCst);
+            }
+        }));
+    }
+    let report = run_with_deadline(
+        &f,
+        f.spec(VerifyMode::SourceDest),
+        &io,
+        |c| {
+            std::thread::sleep(Duration::from_millis(1500));
+            c.cancel();
+        },
+        Duration::from_secs(10),
+        || dev.hang.store(false, Ordering::SeqCst),
+    );
+    let r = report.expect("cancel not honoured within 10 s of the request: the job is stuck");
+    assert_eq!(r.outcome, Outcome::Cancelled);
+    assert_invariant(&f, &r);
+}
+
+#[test]
+fn a_transient_write_error_is_retried_or_resumable() {
+    let f = fixture();
+    let io = FaultIo::new(
+        &f.base,
+        vec![rule(D1, TARGET, Fault::EioWrite(70_000), Some(1))],
+    );
+    // The fault fires once: the next round writes the file again.
+    let r1 = start(&f, &f.spec(VerifyMode::SourceDest), &io);
+    assert_eq!(
+        r1.report.outcome,
+        Outcome::Verified,
+        "{:?}",
+        r1.file(TARGET).destinations[0]
+    );
+    assert!(r1.events.iter().any(|e| matches!(
+        e,
+        Event::Retry {
+            destination: Some(0),
+            ..
+        }
+    )));
+
+    // A fault on every write: failed in this run, retried by a resume once
+    // the drive works again.
+    let f = fixture();
+    let io = FaultIo::new(
+        &f.base,
+        vec![rule(D1, TARGET, Fault::EioWrite(70_000), Some(2))],
+    );
+    let r1 = start(&f, &f.spec(VerifyMode::SourceDest), &io);
+    assert!(matches!(
+        r1.file(TARGET).destinations[0].status,
+        DestStatus::Failed(_)
+    ));
+    let r2 = resume(&f, &r1.report.job_id, &io);
+    assert_eq!(r2.report.outcome, Outcome::Verified);
+}
+
+/// The card's own history is copied, then extended with Wrangle's
+/// generation: its chain file grows. That copy still counts as verified, and
+/// offloading the card again into the same folder (merge) still verifies.
+#[test]
+fn copies_of_a_sealed_card_stay_verified_after_the_mhl_is_written() {
+    let f = fixture();
+    seal_source(&f.src);
+    let io = FaultIo::new(&f.base, vec![]);
+    // `start()` checks the invariant: every `verified` copy equals the card,
+    // or is its chain file with entries added.
+    let r = start(&f, &f.spec(VerifyMode::SourceDest), &io);
+    assert_eq!(r.report.outcome, Outcome::Verified);
+    let chain = f.base.join(D1).join("A002/ascmhl/ascmhl_chain.xml");
+    assert_ne!(
+        fs::read(&chain).unwrap(),
+        fs::read(f.src.join("ascmhl/ascmhl_chain.xml")).unwrap(),
+        "the destination's chain has Wrangle's generation"
+    );
+    // Same card again, into the same folders.
+    let r2 = start(&f, &f.spec(VerifyMode::SourceDest), &io);
+    assert_eq!(
+        r2.report.outcome,
+        Outcome::Verified,
+        "{:#?}",
+        r2.report.files
+    );
+}
+
+#[test]
+fn eio_on_flush_never_verifies() {
+    for opens in [Some(1), None] {
+        let f = fixture();
+        let io = FaultIo::new(&f.base, vec![rule(D2, TARGET, Fault::EioFlush, opens)]);
+        let r = start(&f, &f.spec(VerifyMode::SourceDest), &io);
+        if opens.is_some() {
+            // Once: written again in the next round, then verified.
+            assert_eq!(r.report.outcome, Outcome::Verified);
+            continue;
+        }
+        assert_ne!(r.file(TARGET).destinations[1].status, DestStatus::Verified);
+        assert_not_safe(&r);
+        assert_eq!(r.file(TARGET).destinations[0].status, DestStatus::Verified);
+    }
+}
+
+#[test]
+fn eio_on_rename_never_verifies_and_leaves_no_temp_file() {
+    let f = fixture();
+    let io = FaultIo::new(&f.base, vec![]);
+    // Fails on both attempts.
+    io.rename_fail.lock().unwrap().push((D1, TARGET, 2));
+    let r = start(&f, &f.spec(VerifyMode::SourceDest), &io);
+    assert_ne!(r.file(TARGET).destinations[0].status, DestStatus::Verified);
+    assert_not_safe(&r);
+    assert!(!f.base.join(D1).join("A002").join(CLIPS[2]).exists());
+}
+
+#[test]
+fn several_algorithms_still_catch_a_bad_write() {
+    let f = fixture();
+    let io = FaultIo::new(&f.base, vec![rule(D1, TARGET, Fault::FlipWrite(9), None)]);
+    let mut s = f.spec(VerifyMode::Dest);
+    s.algos = vec![HashAlgo::Md5, HashAlgo::Xxh64, HashAlgo::Sha1];
+    let r = start(&f, &s, &io);
+    assert_eq!(r.report.outcome, Outcome::Failed);
+    assert_not_safe(&r);
+    dest_error(&r, TARGET, 0);
+    assert_eq!(r.file(TARGET).destinations[1].status, DestStatus::Verified);
+}
+
+/// Acts once, when the writer of the card's last file (EMPTY.BIN) opens on
+/// SSD_2: every other file has been read from the card by then.
+fn after_last_read(io: &Arc<FaultIo>, act: impl Fn() + Send + Sync + 'static) {
+    let done = AtomicBool::new(false);
+    *io.hook.lock().unwrap() = Some(Box::new(move |p, reading| {
+        let s = p.to_string_lossy();
+        if !reading
+            && s.contains(&format!("{D2}/"))
+            && s.contains("EMPTY.BIN")
+            && !done.swap(true, Ordering::SeqCst)
+        {
+            act();
+        }
+    }));
+}
+
+#[test]
+fn card_rewritten_after_its_copy_with_the_same_mtime_is_caught_by_the_source_read() {
+    let f = fixture();
+    let io = FaultIo::new(&f.base, vec![]);
+    let target = f.src.join(CLIPS[2]);
+    after_last_read(&io, move || flip_byte(&target, 4242));
+    let s = f.spec(VerifyMode::SourceDest);
+    let r = wrangle_core::start(&s, &mut f.journal(), &opts(&io), &mut |_| {}).unwrap();
+    assert_eq!(r.outcome, Outcome::Failed);
+    assert!(!r.safe_to_format.safe);
+    let i = file_index(&r, TARGET);
+    assert!(r.files[i]
+        .source_error
+        .as_deref()
+        .unwrap()
+        .contains("unstable"));
+}
+
+#[test]
+fn card_changed_after_its_copy_is_never_safe() {
+    for mode in [VerifyMode::Dest, VerifyMode::SourceDest] {
+        let f = fixture();
+        let io = FaultIo::new(&f.base, vec![]);
+        let target = f.src.join(CLIPS[2]);
+        after_last_read(&io, move || {
+            let mut b = fs::read(&target).unwrap();
+            b[7] ^= 1;
+            fs::write(&target, &b).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&target)
+                .unwrap()
+                .set_modified(SystemTime::now() + Duration::from_secs(60))
+                .unwrap();
+        });
+        let r =
+            wrangle_core::start(&f.spec(mode), &mut f.journal(), &opts(&io), &mut |_| {}).unwrap();
+        assert!(!r.safe_to_format.safe, "{mode:?}");
+        if mode == VerifyMode::Dest {
+            assert!(
+                r.safe_to_format
+                    .reasons
+                    .iter()
+                    .any(|x| x.contains("source changed")),
+                "{:?}",
+                r.safe_to_format.reasons
+            );
+        }
+    }
+}
+
+#[test]
+fn a_new_clip_recorded_during_the_job_is_never_safe() {
+    let f = fixture();
+    let io = FaultIo::new(&f.base, vec![]);
+    let src = f.src.clone();
+    after_last_read(&io, move || {
+        fs::write(src.join("CLIPS/A002C004.MOV"), pattern(10_000, 9)).unwrap()
+    });
+    let r = start(&f, &f.spec(VerifyMode::SourceDest), &io);
+    assert!(!r.report.safe_to_format.safe);
+    assert!(r
+        .report
+        .safe_to_format
+        .reasons
+        .iter()
+        .any(|x| x.contains("source changed")));
+}
+
+#[test]
+fn crash_between_rename_and_journal_write_never_trusts_or_deletes_the_file() {
+    // A crash after the rename, before `written` was committed: the row
+    // still says `writing`. Resume can't tell our file from someone else's,
+    // so it checks the file against the card: a wrong one is reported and
+    // kept (never trusted, never deleted), a right one counts.
+    for wrong in [true, false] {
+        let f = fixture();
+        let io = FaultIo::new(&f.base, vec![]);
+        let o = opts(&io);
+        o.control.pause();
+        let r1 = wrangle_core::start(&f.spec(VerifyMode::Dest), &mut f.journal(), &o, &mut |_| {})
+            .unwrap();
+        assert_eq!(r1.outcome, Outcome::Paused);
+        let i = file_index(&r1, TARGET);
+        let copy = f.base.join(D1).join("A002").join(CLIPS[2]);
+        let mut b = fs::read(f.src.join(CLIPS[2])).unwrap();
+        if wrong {
+            b[123] ^= 1;
+        }
+        fs::write(&copy, &b).unwrap();
+        set_journal_state(&f, &r1.job_id, i, 0, "writing");
+        let r2 = resume(&f, &r1.job_id, &io);
+        if wrong {
+            assert!(matches!(
+                r2.file(TARGET).destinations[0].status,
+                DestStatus::Failed(_)
+            ));
+            assert_not_safe(&r2);
+            assert_eq!(fs::read(&copy).unwrap(), b, "the file was replaced");
+        } else {
+            assert_eq!(r2.report.outcome, Outcome::Verified);
+            assert!(r2.report.safe_to_format.safe);
+        }
+    }
+}
+
+#[test]
+fn merge_into_a_half_copied_folder_never_verifies_the_partial_file() {
+    let f = fixture();
+    let io = FaultIo::new(&f.base, vec![]);
+    // An earlier, interrupted Finder copy left half of the clip: a file of
+    // the wrong size is refused before anything is copied.
+    let partial = f.base.join(D1).join("A002").join(CLIPS[2]);
+    fs::create_dir_all(partial.parent().unwrap()).unwrap();
+    let full = fs::read(f.src.join(CLIPS[2])).unwrap();
+    fs::write(&partial, &full[..full.len() / 2]).unwrap();
+    let e = wrangle_core::start(
+        &f.spec(VerifyMode::SourceDest),
+        &mut f.journal(),
+        &opts(&io),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(format!("{e:?}").contains("MergeConflict"), "{e:?}");
+    assert_eq!(fs::read(&partial).unwrap(), &full[..full.len() / 2]);
+
+    // Right size, wrong bytes: copied around, checked, never overwritten.
+    let mut bad = full.clone();
+    bad[full.len() / 2] ^= 1;
+    fs::write(&partial, &bad).unwrap();
+    let r1 = start(&f, &f.spec(VerifyMode::SourceDest), &io);
+    assert_eq!(r1.report.outcome, Outcome::Failed);
+    assert_not_safe(&r1);
+    assert!(dest_error(&r1, TARGET, 0).contains("already at the destination"));
+    assert_eq!(fs::read(&partial).unwrap(), bad, "never overwritten");
+
+    // Moved away as the message says, then resumed: copied and verified.
+    fs::rename(&partial, f.base.join("moved-away.MOV")).unwrap();
+    let r2 = resume(&f, &r1.report.job_id, &io);
+    assert_eq!(r2.report.outcome, Outcome::Verified);
+    assert!(r2.report.safe_to_format.safe);
+}
+
+#[test]
+fn written_copies_damaged_while_paused_are_caught_on_resume() {
+    let f = fixture();
+    // Slow drives, so the readback is still running when the pause lands.
+    let total: u64 = (0..4).map(|i| 250_000 + i * 50_000).sum::<u64>() + 7;
+    let io = FaultIo::new(&f.base, vec![])
+        .slow_at(D1, total, Duration::from_millis(30))
+        .slow_at(D2, total, Duration::from_millis(30));
+    let o = opts(&io);
+    let c = o.control.clone();
+    // Pause as soon as the readback starts.
+    *io.hook.lock().unwrap() = Some(Box::new(move |p, reading| {
+        if reading && p.to_string_lossy().contains(&format!("{D1}/")) {
+            c.pause();
+        }
+    }));
+    let r1 =
+        wrangle_core::start(&f.spec(VerifyMode::Dest), &mut f.journal(), &o, &mut |_| {}).unwrap();
+    assert_eq!(r1.outcome, Outcome::Paused);
+    *io.hook.lock().unwrap() = None;
+    *io.device(D1).slow.lock().unwrap() = None;
+    *io.device(D2).slow.lock().unwrap() = None;
+    let mut damaged = 0;
+    for file in &r1.files {
+        for (d, df) in file.destinations.iter().enumerate() {
+            if df.status == DestStatus::Copied && file.size > 0 {
+                let p = r1.destinations[d].root.join(&file.path);
+                flip_byte(&p, 0);
+                damaged += 1;
+            }
+        }
+    }
+    assert!(damaged > 0, "paused before every copy was read back");
+    let r2 = resume(&f, &r1.job_id, &io);
+    assert_eq!(r2.report.outcome, Outcome::Verified);
+    assert!(r2.retries(Some(0)) + r2.retries(Some(1)) >= damaged);
+}
+
+#[test]
+fn cancel_mid_copy_claims_nothing_and_leaves_no_temp_files() {
+    let f = fixture();
+    let io = FaultIo::new(&f.base, vec![]);
+    let o = opts(&io);
+    let c = o.control.clone();
+    *io.hook.lock().unwrap() = Some(Box::new(move |p, reading| {
+        if !reading && p.to_string_lossy().contains(TARGET) {
+            c.cancel();
+        }
+    }));
+    let r = wrangle_core::start(
+        &f.spec(VerifyMode::SourceDest),
+        &mut f.journal(),
+        &o,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(r.outcome, Outcome::Cancelled);
+    assert!(!r.safe_to_format.safe);
+    assert_invariant(&f, &r);
+    for d in [D1, D2] {
+        for e in walk(&f.base.join(d)) {
+            assert!(
+                !e.to_string_lossy().ends_with(".wrangle-part"),
+                "{}",
+                e.display()
+            );
         }
     }
 }

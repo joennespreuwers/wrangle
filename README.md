@@ -27,8 +27,10 @@ what is really on the media, writes ASC MHL, and tells you when the card is
   offload, or a card that has since shot more clips), Wrangle merges into it:
   files already there are re-read and compared with the card, never trusted
   on name or size, and only missing files are copied. A different file with
-  the same name fails and is left untouched. `--existing suffix` copies into
-  `A001_2` instead; `--existing fail` refuses.
+  the same name fails and is left untouched. A folder that holds a
+  *different* card (two cards both called `Untitled`) is refused, never
+  mixed. `--existing suffix` copies into `A001_2` instead (the same name on
+  every drive); `--existing fail` refuses.
 
 **Verify**
 
@@ -37,7 +39,8 @@ what is really on the media, writes ASC MHL, and tells you when the card is
 - A bad copy is re-copied once, then reported as a suspect drive, cable or
   port.
 - Names the drive when one becomes very slow or stops responding mid-job,
-  instead of just crawling along.
+  instead of just crawling along. Pause and cancel still work when a drive
+  hangs.
 - `wrangle verify` re-checks a drive against its MHL at any time later.
 
 **ASC MHL**
@@ -54,8 +57,8 @@ what is really on the media, writes ASC MHL, and tells you when the card is
   separate **physical** drives (two folders on one disk, a disk image on
   the same disk, or a copy on the card's own device, don't count), with no failures and an unchanged card.
 - Otherwise **NOT SAFE**, with every reason.
-- Some USB bridges and RAID boxes report no drive identity; those count as
-  one drive unless you sign off that they are separate
+- Some USB bridges and RAID boxes report no drive identity; copies on those
+  don't count unless you sign off that the drives are separate
   (`--unknown-drives-are-separate <initials>`), which the report records.
 
 **Crash-safe**
@@ -63,8 +66,11 @@ what is really on the media, writes ASC MHL, and tells you when the card is
 - Every step is recorded in a journal (SQLite) before the next one.
 - Ctrl-C pauses, and so does a pulled card. An unplugged or full destination
   drops out while the others finish.
-- `wrangle resume` continues without re-copying verified files, and refuses a
-  card whose contents changed.
+- `wrangle resume` continues without re-copying verified files (it re-reads
+  them, in case a drive was swapped), never deletes a file it didn't write,
+  and refuses a card whose contents changed. A card that comes back at
+  another path (`NO NAME 1`) or a drive in another dock: `--source <path>`,
+  `--dest <n>=<path>`.
 
 **Checks before copying**
 
@@ -110,6 +116,7 @@ wrangle offload /Volumes/A001 --dest /Volumes/RAID_01 --detach   # start, return
 wrangle watch <job-id>           # follow a running job (or see how it ended)
 wrangle pause <job-id>           # or Ctrl-C while following it
 wrangle resume <job-id>          # after a pause, crash or unplugged drive
+wrangle resume <job-id> --source "/Volumes/NO NAME 1"   # the card came back at another path
 wrangle verify /Volumes/RAID_01/Day03/A001   # re-check a drive against its MHL (Ctrl-C stops it)
 wrangle find A003C012            # which drives hold this clip?
 wrangle status                   # recent jobs

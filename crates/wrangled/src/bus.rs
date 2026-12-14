@@ -7,13 +7,15 @@ use std::sync::Mutex;
 use wrangle_api::{Event, EventEnvelope, Notification, SubscribeParams, Subscribed, Topic};
 
 /// Events kept for `since_seq` catch-up.
-const RING: usize = 20_000;
+pub const RING: usize = 20_000;
 
 pub struct Bus {
     inner: Mutex<Inner>,
 }
 
 struct Inner {
+    /// The number before this daemon's first event.
+    base: u64,
     seq: u64,
     ring: VecDeque<EventEnvelope>,
     subs: Vec<Sub>,
@@ -29,12 +31,18 @@ struct Sub {
 
 impl Sub {
     fn wants(&self, e: &Event) -> bool {
-        (self.topics.is_empty() || self.topics.contains(&e.topic()))
-            && match &self.owner {
-                Some(o) => e.owner() == Some(o.as_str()),
-                None => true,
-            }
+        wants(&self.topics, self.owner.as_deref(), e)
     }
+}
+
+/// Does a subscription to `topics` (all when empty) and `owner` (one job,
+/// or all) receive `e`?
+pub fn wants(topics: &[Topic], owner: Option<&str>, e: &Event) -> bool {
+    (topics.is_empty() || topics.contains(&e.topic()))
+        && match owner {
+            Some(o) => e.owner() == Some(o),
+            None => true,
+        }
 }
 
 fn line(env: &EventEnvelope) -> String {
@@ -57,9 +65,19 @@ fn now() -> f64 {
 
 impl Default for Bus {
     fn default() -> Self {
+        Bus::starting_at(0)
+    }
+}
+
+impl Bus {
+    /// A bus whose first event is `base + 1`. The daemon starts at the time
+    /// it started, in microseconds, so sequence numbers keep growing across
+    /// restarts and a client from before one sees that it missed events.
+    pub fn starting_at(base: u64) -> Self {
         Bus {
             inner: Mutex::new(Inner {
-                seq: 0,
+                base,
+                seq: base,
                 ring: VecDeque::new(),
                 subs: Vec::new(),
             }),
@@ -82,8 +100,10 @@ impl Bus {
                 return true;
             }
             let t = text.get_or_insert_with(|| line(&env));
-            // A closed connection drops its subscription.
-            s.tx.send(t.clone()).is_ok()
+            // A closed connection drops its subscription, and so does one
+            // that stopped reading: its queue is full (see `server::QUEUE`).
+            // Nothing here ever waits for a client.
+            s.tx.try_send(t.clone()).is_ok()
         });
         if g.ring.len() == RING {
             g.ring.pop_front();
@@ -108,12 +128,27 @@ impl Bus {
             tx,
         };
         let mut missed = false;
-        if let Some(since) = p.since_seq {
-            let oldest = g.ring.front().map_or(g.seq + 1, |e| e.seq);
-            missed = since + 1 < oldest && since < g.seq;
+        if let Some(mut since) = p.since_seq {
+            // 0: everything this daemon has.
+            if since == 0 {
+                since = g.base;
+            }
+            // Higher than anything published: the client's number came from
+            // somewhere else (a clock that went back between restarts). It
+            // may have missed anything; send all that is left.
+            if since > g.seq {
+                missed = true;
+                since = g.base;
+            }
+            let oldest = g.ring.front().map_or(g.seq.saturating_add(1), |e| e.seq);
+            missed |= since.saturating_add(1) < oldest && since < g.seq;
             for env in g.ring.iter().filter(|e| e.seq > since) {
-                if sub.wants(&env.event) {
-                    let _ = sub.tx.send(line(env));
+                if sub.wants(&env.event) && sub.tx.try_send(line(env)).is_err() {
+                    // Its queue is full: the client isn't reading.
+                    return Subscribed {
+                        seq: g.seq,
+                        missed: true,
+                    };
                 }
             }
         }

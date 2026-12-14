@@ -224,9 +224,11 @@ pub fn connect_or_spawn(
 ) -> Result<Client, ClientError> {
     match Client::connect(ep, client_name) {
         Ok(mut c) => {
-            let stale = spawn
-                .want_version
-                .is_some_and(|v| v != c.hello.daemon_version);
+            // A replay daemon (`wrangled --replay`) is never restarted: it is
+            // a recording, started on purpose.
+            let stale = spawn.want_version.is_some_and(|v| {
+                v != c.hello.daemon_version && !c.hello.daemon_version.ends_with(" (replay)")
+            });
             if !stale {
                 return Ok(c);
             }
@@ -239,7 +241,21 @@ pub fn connect_or_spawn(
             drop(c);
             wait_gone(ep, Duration::from_secs(10));
         }
-        Err(ClientError::NotRunning(_)) => {}
+        Err(ClientError::NotRunning(_)) => {
+            // Refused while the socket exists: the daemon may only be busy
+            // accepting (many clients at once). Try again briefly before
+            // starting another one.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while ep.address.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+                if let Ok(c) = Client::connect(ep, client_name) {
+                    return Ok(c);
+                }
+            }
+        }
+        // It closed the connection during the handshake: it was exiting
+        // (idle) just as we connected. Start a new one.
+        Err(ClientError::Closed) => wait_gone(ep, Duration::from_secs(2)),
         Err(e) => return Err(e),
     }
     start_daemon(ep, spawn.exe)?;
@@ -251,8 +267,11 @@ pub fn connect_or_spawn(
                 return Err(ClientError::NotRunning(io::Error::new(
                     e.kind(),
                     format!(
-                        "started {} but it did not answer: {e}; see {}",
+                        "started {} but it did not answer: {e}.{} See {}",
                         spawn.exe.display(),
+                        last_log_line(ep)
+                            .map(|l| format!(" It logged: {l}."))
+                            .unwrap_or_default(),
                         ep.log_file().display()
                     ),
                 )))
@@ -263,6 +282,17 @@ pub fn connect_or_spawn(
             Err(e) => return Err(e),
         }
     }
+}
+
+/// The last line the daemon logged: why it did not start, usually.
+fn last_log_line(ep: &Endpoint) -> Option<String> {
+    let text = std::fs::read(ep.log_file()).ok()?;
+    let tail = &text[text.len().saturating_sub(4096)..];
+    String::from_utf8_lossy(tail)
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_string())
 }
 
 fn wait_gone(ep: &Endpoint, timeout: Duration) {

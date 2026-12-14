@@ -179,12 +179,12 @@ fn dry_run(c: &mut Client, req: &OffloadRequest, json: bool) -> ExitCode {
         }
         Err(e) => return conn::fail(&e.to_string(), json),
     };
-    if !json {
-        for n in &p.notes {
-            eprintln!("  WARNING: {n}");
-        }
-    }
     if let Some(r) = &p.refusal {
+        if !json {
+            for n in &p.notes {
+                eprintln!("  WARNING: {n}");
+            }
+        }
         if json {
             println!(
                 "{}",

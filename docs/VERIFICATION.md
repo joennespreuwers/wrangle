@@ -4,7 +4,7 @@ This page describes exactly what Wrangle does before it calls a file
 "verified", and a card "SAFE TO FORMAT". If the code and this page disagree,
 that is a data-integrity bug.
 
-Status: **Phase 1 (0.1.0)**. Covers the copy, verify, journal and resume
+Status: **0.3.1**. Covers the copy, verify, journal and resume
 stages, ASC MHL, and the SAFE TO FORMAT rule.
 
 ## 1. Copy: read once, write N times
@@ -17,7 +17,9 @@ stages, ASC MHL, and the SAFE TO FORMAT rule.
    first algorithm's result is `H_src`, used for verification. The others are
    recorded in the MHL and the report.
 3. Each destination writes to a temporary name, `.<name>.wrangle-part`, created
-   exclusively (fails if anything exists there).
+   exclusively (fails if anything exists there). When that name would be too
+   long for the filesystem, the temp name is `.<hash of name>.wrangle-part`.
+   Preflight counts the temp name in the path-length check.
 4. After the last byte, Wrangle checks two things:
    - The number of bytes read equals the size recorded at scan time. A reader
      that reports end-of-file early is treated as a read error and retried.
@@ -38,9 +40,20 @@ stages, ASC MHL, and the SAFE TO FORMAT rule.
 7. After all files, every folder that was written into is flushed (macOS,
    Linux), so the renames are durable.
 
+A write that fails while the destination is still connected (an I/O error,
+a failed rename) is tried **once more** before the copy is FAILED. A file
+already at the final name is never written over.
+
+A destination that stops answering (a call to it runs for 15 s) is named
+while the job runs, for any file size. After a pause or cancel, Wrangle waits
+3 s for such a drive, then stops without it: its files in flight are not
+claimed, and resume checks whatever the stuck drive may still have written.
+The write probe in preflight gives up after 30 s.
+
 ### Source read errors
 
-A read error is retried up to **3 times** with backoff (0.5 s, 1 s). After
+A file is read up to **3 times** in all (the first read and 2 retries, after
+0.5 s and 1 s). After
 that the file is FAILED, the job continues with the other files, and the card
 is never "safe". If the whole source disappears (card pulled), the job
 **pauses** instead: re-insert the card and `wrangle resume <job>`.
@@ -86,13 +99,24 @@ If `<destination>/<path>/<card>` already exists, the policy decides
     file, or the reverse.
   - The MHL history on the destination is continued: a new generation, with
     every file listed.
-- **suffix**: copy into `<card>_2` (or the next free number).
+  - Preflight refuses when the folder holds **another card**: a file this
+    card doesn't have, or one of a different size. Cards that mount with the
+    same name (`Untitled`, `NO NAME`, `EOS_DIGITAL`) never end up in one
+    folder. Give the card its own name with `--name`, or use `--existing
+    suffix`.
+  - Two jobs never write into the same card folder at the same time.
+- **suffix**: copy into `<card>_2` (or the next free number). The name is
+  the same on every destination.
 - **fail**: refuse the job.
 
-Limit: a card that carries its own ASC MHL history can't be merged into a
-destination whose copy of that history was extended by an earlier offload.
-The destination's `ascmhl_chain.xml` then differs from the card's, so that
-file fails. Use `--existing suffix` for such re-offloads.
+A card that carries its own ASC MHL history: the copy of its
+`ascmhl_chain.xml` grows when Wrangle adds its generation. That copy counts
+as verified when it holds every entry of the card's chain, in order, at its
+start (plus the new ones). So a resume, or a merge of the same card into an
+earlier copy, still verifies.
+
+Temp files (`.wrangle-part`, `*.mhl.tmp`) left by an earlier run that
+stopped mid-write are removed when a new job writes into the folder.
 
 ## 3. ASC MHL and the source's own history
 
@@ -102,12 +126,25 @@ file fails. Use `--existing suffix` for such re-offloads.
   hash and size. A mismatch is a **hard stop** for that file. This is the
   only defence against a reader that returns the *same* wrong bytes on every
   read (§6).
+- A card history that doesn't match its own chain (a changed, missing or
+  unlisted generation) is refused: its hashes can't be trusted. So is a
+  history that is a symbolic link, a history file that is not a regular file
+  or is larger than 256 MiB, and a path in it that would leave the card
+  (`..`). A file the card's history lists but that is not on the card makes
+  the card NOT SAFE.
+- A card with a file or folder name that XML can't hold (most control
+  characters, or a name that isn't Unicode) is refused before anything is
+  written: its MHL could never be written, so it could never be SAFE.
+- If a run stops between writing a generation and listing it in the chain,
+  the next write on that destination completes the chain.
 - **After verification**, each destination on which every file verified gets
   a new ASC MHL generation (`transfer`). Any history copied from the card is
   continued, and nested histories are referenced. The creator comment records
   the verification mode. `--legacy-mhl` also writes an MHL 1.1 file.
 - `wrangle verify <folder>` re-reads a destination uncached, months later, and
-  checks it against its MHL history. Histories written by Wrangle pass the
+  checks it against its MHL history. Every recorded format of a file is
+  checked (one read computes them all), not only the first: a wrong MD5 next
+  to a right xxHash is a mismatch. Histories written by Wrangle pass the
   reference `ascmhl` tool, and Wrangle verifies histories written by `ascmhl`
   (CI: `mhl-interop.yml`).
 
@@ -158,13 +195,27 @@ hardware test rig (plan §8.7).
 - Each file has a state per destination: `pending → writing → written →
   verified | failed`.
 - `wrangle resume <job>` re-scans the card and **refuses** if its
-  fingerprint (sorted paths, sizes, mtimes) changed. It then:
-  - deletes `.wrangle-part` leftovers;
-  - re-copies `writing` files and `written` files that are missing;
-  - re-verifies `written` files;
-  - skips `verified` files.
+  fingerprint (sorted paths, sizes, mtimes) changed. A card that came back
+  at another path is found with `--source <path>`, a drive in another dock
+  with `--dest <n>=<path>`; the fingerprint check still applies, and copies
+  on a moved drive are re-read like on any resume. It then:
+  - deletes this job's `.wrangle-part` leftovers;
+  - copies `pending` and `writing` files again. A file found at the final
+    name is **not trusted and never deleted**: it is re-read and must equal
+    `H_src`, or it is FAILED and left in place;
+  - re-verifies `written` files, and `verified` files too: the drive may have
+    been swapped or changed since. A copy that now differs is FAILED, never
+    overwritten;
+  - copies a `failed` file again if nothing is at its final name;
+  - creates the card folder again if the drive is there but the folder is
+    not.
+- Resume refuses a cancelled job, and a job that already finished with every
+  copy verified (run `wrangle verify` on the copies to check them again).
 - A destination that is unplugged mid-job becomes `lost`, and one that is full
-  becomes `full`. The others continue; the job is `partial` (exit code 2).
+  becomes `full`. So does one whose folders can't be flushed after the copy
+  (a real I/O error; file systems that can't flush a folder at all are
+  logged only): its new file names may not be durable, so its copies count
+  only after a resume checks them again. The others continue; the job is `partial` (exit code 2).
   Resume picks the destination up again once it is back.
 
 **SAFE TO FORMAT** is shown only when **all** of these hold:
@@ -179,14 +230,19 @@ hardware test rig (plan §8.7).
   counts as the same device as every other copy: it could be a file on any of
   them. That is always so for a mounted VHD on Windows. A RAM disk is treated
   the same way.
-- Drives that report no identity (some USB bridges, RAID enclosures) count
-  as one device. The exception is when someone signs off with their initials
-  that they are separate (`--unknown-drives-are-separate JS`). The sign-off is
+- Drives that report no identity (some USB bridges, RAID enclosures) don't
+  count: such a drive could be the card's own drive or the drive of another
+  copy. If the card's own drive can't be identified, no copy counts. Network
+  shares count as one device per server (by name or address); a share
+  served by this machine counts as the same device as its disks. The
+  exception is when someone signs off with their initials that the drives
+  are separate (`--unknown-drives-are-separate JS`). The sign-off is
   stored in the journal, and the report names every copy that counted only
   because of it. It never overrides a drive that *was* identified as shared,
   and it never overrides a failure.
 - every file verified on each counted copy, and zero failures anywhere;
-- an MHL generation written on each counted copy;
+- an MHL generation written on each counted copy, and still there at the end;
+- every file the card's own MHL history lists is on the card;
 - the card re-scanned at the end with an unchanged fingerprint.
 
 Otherwise the verdict is **NOT SAFE**, with every reason that applies.
@@ -249,6 +305,17 @@ interop tests fail (plan §8).
   the NAS".
 - **Hardware RAID / enclosures** present one logical device. Wrangle cannot
   see the disks behind them, so they count as one device for SAFE TO FORMAT.
+  The reverse is also true: two LUNs of one RAID, two Windows Storage Spaces
+  on the same disks, or a multi-device btrfs volume look like separate
+  devices. Don't count two copies on one storage system as two backups.
+- **Only file contents are copied.** Extended attributes, resource forks and
+  macOS Finder metadata are not. On exFAT and FAT drives macOS may add its own
+  `._` files; they are ignored by every check.
+- **A disk image with a shadow file** (`hdiutil -shadow`) is traced to the
+  drive of its base image only.
+- **Case sensitivity** is probed on each destination folder before copying
+  (a test file, then its name in upper case). Unicode normalization
+  (NFC/NFD) follows the file system type.
 - **Not yet in Phase 1:** FUSE-level fault injection and Linux device-mapper
   tests (plan §8.1–8.2), the Windows cache-bypass test, and the manual hardware
   checklist and soak test (plan §8.7–8.8).

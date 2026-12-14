@@ -34,6 +34,33 @@ pub(crate) fn in_ascmhl(rel: &Path) -> bool {
         .any(|c| matches!(c, Component::Normal(n) if n == ASCMHL_FOLDER))
 }
 
+/// A copied history's chain file is the one file Wrangle changes after
+/// copying it: writing a generation adds an entry. True when `dst` is the
+/// chain file `src` with entries added (every entry of `src`, in order, at
+/// its start), so it still holds what the card's history recorded.
+pub fn chain_grew_from(rel: &Path, src: &Path, dst: &Path) -> bool {
+    let is_chain = rel
+        .file_name()
+        .is_some_and(|n| n == wrangle_mhl::CHAIN_FILE)
+        && rel
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == ASCMHL_FOLDER);
+    if !is_chain {
+        return false;
+    }
+    let read = |p: &Path| -> Option<Vec<wrangle_mhl::ChainEntry>> {
+        if std::fs::symlink_metadata(p).ok()?.len() > wrangle_mhl::MAX_MHL_FILE {
+            return None;
+        }
+        wrangle_mhl::parse_chain(&std::fs::read(p).ok()?).ok()
+    };
+    match (read(src), read(dst)) {
+        (Some(s), Some(d)) => d.len() >= s.len() && d[..s.len()] == s[..],
+        _ => false,
+    }
+}
+
 /// Folders (relative to the source root, `""` for the root) that hold an
 /// `ascmhl` history, deepest first.
 fn history_roots(scan: &Scan, source: &Path) -> Vec<PathBuf> {
@@ -82,7 +109,15 @@ impl SourceHistory {
         let mut histories = Vec::new();
         for r in &roots {
             let h = History::open(source.join(r))
-                .map_err(|e| format!("cannot read the MHL history in {}: {e}", show(r)))?;
+                .map_err(|e| format!("cannot read the MHL history in {}: {e}", show_history(r)))?;
+            // A generation that doesn't match its chain was changed after it
+            // was written: its hashes can't be trusted to check the card.
+            if let Some(issue) = h.chain_issues().first() {
+                return Err(format!(
+                    "the MHL history in {} is damaged: {issue}",
+                    show_history(r)
+                ));
+            }
             histories.push(h);
         }
         let mut recorded = BTreeMap::new();
@@ -190,6 +225,16 @@ fn show(p: &Path) -> String {
     }
 }
 
+/// A history root for messages: `ascmhl` for the card's own history, or
+/// `CLIPS/ascmhl` for a nested one.
+pub(crate) fn show_history(p: &Path) -> String {
+    if p.as_os_str().is_empty() {
+        ASCMHL_FOLDER.into()
+    } else {
+        format!("{}/{ASCMHL_FOLDER}", show(p))
+    }
+}
+
 fn comment(mode: VerifyMode) -> String {
     match mode {
         VerifyMode::SourceDest => {
@@ -258,6 +303,11 @@ pub(crate) fn write_destination(ctx: &Ctx, d: usize) -> Result<Vec<String>, Stri
     for r in &roots {
         let abs = dest_root.join(r);
         let mut history = History::open(&abs).map_err(|e| e.to_string())?;
+        // A previous run may have stopped between writing a generation and
+        // chaining it.
+        history
+            .complete_interrupted_write()
+            .map_err(|e| format!("{}: {e}", show(r)))?;
         let mut header = HashList::new(
             CreatorInfo::wrangle(version).with_comment(comment(data.job.mode)),
             ProcessType::Transfer,

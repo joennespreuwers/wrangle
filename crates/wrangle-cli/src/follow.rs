@@ -10,8 +10,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use wrangle_api::client::{Client, ClientError};
 use wrangle_api::{
-    method, Empty, Event, EventEnvelope, JobDetail, JobRef, JobState, OffloadRequest, Stage,
-    Started, SubscribeParams, Subscribed, Topic, VerifyRef, VerifyTask,
+    method, Empty, Event, EventEnvelope, JobDetail, JobRef, JobState, OffloadRequest, ResumeParams,
+    Stage, Started, SubscribeParams, Subscribed, Topic, VerifyRef, VerifyTask,
 };
 
 static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
@@ -127,16 +127,13 @@ fn detached(id: &str, json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-pub fn resume(c: &mut Client, id: &str, detach: bool, json: bool) -> ExitCode {
+pub fn resume(c: &mut Client, p: ResumeParams, detach: bool, json: bool) -> ExitCode {
+    let id = p.job_id.clone();
+    let id = id.as_str();
     if let Err(e) = subscribe_jobs(c, Some(id), None) {
         return conn::fail(&e.to_string(), json);
     }
-    if let Err(e) = c.call::<_, Started>(
-        method::JOB_RESUME,
-        &JobRef {
-            job_id: id.to_string(),
-        },
-    ) {
+    if let Err(e) = c.call::<_, Started>(method::JOB_RESUME, &p) {
         return conn::fail(&e.to_string(), json);
     }
     if detach {
@@ -161,7 +158,7 @@ pub fn follow(c: &mut Client, id: &str, json: bool) -> ExitCode {
                 }
             }
             Ok(None) => {}
-            Err(e) => return conn::fail(&format!("lost the daemon: {e}"), json),
+            Err(e) => return conn::fail(&lost(id, &e), json),
         }
     }
     r.clear();
@@ -185,12 +182,21 @@ pub fn run_to_end(c: &mut Client, req: &OffloadRequest, json: bool) -> Result<Jo
                 }
             }
             Ok(_) => {}
-            Err(e) => return Err(format!("lost the daemon: {e}")),
+            Err(e) => return Err(lost(&id, &e)),
         }
     }
     r.clear();
     c.call(method::JOB_GET, &JobRef { job_id: id })
         .map_err(|e| e.to_string())
+}
+
+/// The daemon went away mid-job: the job stopped, and its progress is in
+/// the journal.
+fn lost(id: &str, e: &dyn std::fmt::Display) -> String {
+    format!(
+        "lost the daemon ({e}). Job {id} stopped where it was and is not safe to \
+         format; continue it with `wrangle resume {id}`"
+    )
 }
 
 /// Prints how a job ended and returns its exit code.
@@ -241,10 +247,15 @@ fn print_detail(d: &JobDetail, json: bool) -> ExitCode {
         }
         (_, Some(report)) => {
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(report).expect("report serialises")
-                );
+                // The report, plus where its files were written.
+                let mut v = serde_json::to_value(report).expect("report serialises");
+                if let Some(o) = v.as_object_mut() {
+                    o.insert(
+                        "reports_written".into(),
+                        serde_json::to_value(&d.reports_written).expect("paths serialise"),
+                    );
+                }
+                println!("{}", serde_json::to_string_pretty(&v).expect("json"));
             } else {
                 print_summary(report);
             }
@@ -299,7 +310,7 @@ pub fn watch(c: &mut Client, id: &str, raw: bool, json: bool) -> ExitCode {
                 }
             }
             Ok(None) => break,
-            Err(e) => return conn::fail(&format!("lost the daemon: {e}"), json),
+            Err(e) => return conn::fail(&lost(id, &e), json),
         }
     }
     r.clear();
@@ -327,11 +338,34 @@ pub fn control(c: &mut Client, m: &str, id: &str, json: bool) -> ExitCode {
         },
     ) {
         Ok(_) => {
-            let verb = if m == method::JOB_PAUSE {
-                "pausing"
-            } else {
-                "cancelling"
+            let pause = m == method::JOB_PAUSE;
+            // The daemon accepts both for a job that isn't running and does
+            // nothing: say so, instead of "pausing" a finished job.
+            let state = c
+                .call::<_, JobDetail>(
+                    method::JOB_GET,
+                    &JobRef {
+                        job_id: id.to_string(),
+                    },
+                )
+                .map(|d| d.state);
+            let took = match state {
+                Ok(JobState::Pausing | JobState::Paused) => true,
+                Ok(JobState::Cancelled) => !pause,
+                Ok(JobState::Preparing | JobState::Running) => true,
+                Ok(_) => false,
+                Err(_) => true,
             };
+            if !took {
+                let state = state
+                    .ok()
+                    .and_then(|s| serde_json::to_value(s).ok())
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default();
+                let what = if pause { "pause" } else { "cancel" };
+                return conn::fail(&format!("job {id} is {state}: nothing to {what}"), json);
+            }
+            let verb = if pause { "pausing" } else { "cancelling" };
             if json {
                 println!("{}", serde_json::json!({ "job_id": id, "outcome": verb }));
             } else {
@@ -499,7 +533,8 @@ impl Renderer {
                 reason,
                 ..
             } => {
-                let where_ = destination.map_or("source".to_string(), |d| format!("dest {d}"));
+                let where_ =
+                    destination.map_or("source".to_string(), |d| format!("destination {}", d + 1));
                 let _ = writeln!(err, "{clear}  FAILED {path} [{where_}]: {reason}");
             }
             Event::JobRetry {
@@ -509,7 +544,8 @@ impl Renderer {
                 reason,
                 ..
             } => {
-                let where_ = destination.map_or("source".to_string(), |d| format!("dest {d}"));
+                let where_ =
+                    destination.map_or("source".to_string(), |d| format!("destination {}", d + 1));
                 let _ = writeln!(err, "{clear}  retry #{attempt} {path} [{where_}]: {reason}");
             }
             Event::DestinationUnavailable {
@@ -519,7 +555,8 @@ impl Renderer {
             } => {
                 let _ = writeln!(
                     err,
-                    "{clear}  DESTINATION {destination} UNAVAILABLE: {reason}"
+                    "{clear}  DESTINATION {} UNAVAILABLE: {reason}",
+                    destination + 1
                 );
             }
             _ => {}

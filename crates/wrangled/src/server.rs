@@ -81,9 +81,19 @@ pub fn wake(ep: &Endpoint) {
     }
 }
 
+/// Lines queued for one client at most: room for every buffered event plus
+/// some replies. A client that stops reading loses its event subscription
+/// when this is full; replies then wait for it, so its connection thread
+/// stops reading requests too. Memory per client stays bounded.
+pub const QUEUE: usize = crate::bus::RING + 1_000;
+
+/// The longest request line accepted. Requests are small JSON objects; a
+/// longer line ends the connection.
+pub const MAX_LINE: u64 = 4 << 20;
+
 fn connection(id: u64, stream: Stream, h: Arc<dyn Handler>) {
     let stream = Arc::new(stream);
-    let (tx, rx) = crossbeam_channel::unbounded::<String>();
+    let (tx, rx) = crossbeam_channel::bounded::<String>(QUEUE);
     let writer = {
         let s = Arc::clone(&stream);
         std::thread::spawn(move || {
@@ -101,17 +111,43 @@ fn connection(id: u64, stream: Stream, h: Arc<dyn Handler>) {
     };
     h.connected(&conn);
     let mut r = BufReader::new(&*stream);
-    let mut line = String::new();
+    let mut bytes = Vec::new();
     loop {
-        line.clear();
-        match r.read_line(&mut line) {
+        bytes.clear();
+        match io::Read::take(&mut r, MAX_LINE).read_until(b'\n', &mut bytes) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        if line.trim().is_empty() {
-            continue;
+        if !bytes.ends_with(b"\n") && bytes.len() as u64 >= MAX_LINE {
+            let reply = Response {
+                jsonrpc: "2.0".into(),
+                id: Value::Null,
+                result: None,
+                error: Some(RpcError::new(
+                    code::INVALID_REQUEST,
+                    format!("request longer than {MAX_LINE} bytes"),
+                )),
+            };
+            let mut text = serde_json::to_string(&reply).expect("response serialises");
+            text.push('\n');
+            let _ = conn.tx.send(text);
+            break;
         }
-        if let Some(reply) = dispatch(&conn, &*h, &line) {
+        let reply = match std::str::from_utf8(&bytes) {
+            Ok(line) if line.trim().is_empty() => continue,
+            Ok(line) => dispatch(&conn, &*h, line),
+            // Not UTF-8: say so, and keep the connection.
+            Err(e) => Some(Response {
+                jsonrpc: "2.0".into(),
+                id: Value::Null,
+                result: None,
+                error: Some(RpcError::new(
+                    code::PARSE_ERROR,
+                    format!("the request is not UTF-8 ({e})"),
+                )),
+            }),
+        };
+        if let Some(reply) = reply {
             let mut text = serde_json::to_string(&reply).expect("response serialises");
             text.push('\n');
             if conn.tx.send(text).is_err() {

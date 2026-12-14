@@ -105,7 +105,10 @@ impl FsFamily {
             // HFS+ stores names decomposed (NFD), so the limit applies to
             // the decomposed form.
             FsFamily::HfsPlus => &[(255, Utf16UnitsNfd)],
-            FsFamily::Apfs | FsFamily::Ext4 => &[(255, Bytes)],
+            // APFS takes 255 UTF-16 units (measured: 255 CJK characters,
+            // 765 bytes, are accepted); ext4 takes 255 bytes.
+            FsFamily::Apfs => &[(255, Utf16Units)],
+            FsFamily::Ext4 => &[(255, Bytes)],
             FsFamily::Unknown => &[(255, Bytes), (255, Utf16Units), (255, Utf16UnitsNfd)],
         }
     }
@@ -461,7 +464,11 @@ pub fn check_paths(
         if bad.iter().any(|b| file.starts_with(b)) {
             continue;
         }
-        let len = unit.measure(dest_root.join(file).as_os_str());
+        // The copy is first written under a temp name of fixed length in
+        // the same folder: that path must fit too.
+        let name = unit.measure(file.file_name().unwrap_or_default());
+        let len = unit.measure(dest_root.join(file).as_os_str()) - name
+            + name.max(crate::copy::temp_len(name));
         if len > max {
             issues.push(NameIssue {
                 path: file.to_path_buf(),
@@ -660,10 +667,13 @@ impl Key {
     }
 }
 
-/// NFC of the lower-cased decomposed form: equal for names that differ
-/// only in case and/or normalization.
+/// Full Unicode case folding of the decomposed form, recomposed: equal for
+/// names that differ only in case and/or normalization. Full folding, not
+/// `to_lowercase`: APFS treats `Straße`/`Strasse`, `ﬁ`/`fi` and `ς`/`σ` as
+/// one name, and a missed pair merges two folders on the destination.
 fn fold(s: &str) -> String {
-    s.nfd().collect::<String>().to_lowercase().nfc().collect()
+    let d: String = s.nfd().collect();
+    caseless::default_case_fold_str(&d).nfc().collect()
 }
 
 fn collision_kind<'a>(names: impl Iterator<Item = &'a OsStr>) -> CollisionKind {
@@ -671,7 +681,7 @@ fn collision_kind<'a>(names: impl Iterator<Item = &'a OsStr>) -> CollisionKind {
     let all_eq = |f: &dyn Fn(&str) -> String| names.windows(2).all(|w| f(&w[0]) == f(&w[1]));
     if all_eq(&|s| s.nfc().collect()) {
         CollisionKind::Unicode
-    } else if all_eq(&|s| s.to_lowercase()) {
+    } else if all_eq(&|s| caseless::default_case_fold_str(s)) {
         CollisionKind::Case
     } else {
         CollisionKind::CaseAndUnicode
@@ -688,7 +698,7 @@ fn nf_label(s: &str) -> &'static str {
 }
 
 /// A path for messages: lossy UTF-8 with control characters escaped.
-fn shown(p: &Path) -> String {
+pub(crate) fn shown(p: &Path) -> String {
     let mut out = String::new();
     for ch in p.to_string_lossy().chars() {
         if ch.is_control() {
@@ -862,14 +872,8 @@ mod tests {
         let e200 = "é".repeat(200);
         assert!(ok(&e200, FsFamily::Ntfs));
         assert!(ok(&e200, FsFamily::ExFat));
-        assert!(matches!(
-            err(&e200, FsFamily::Apfs),
-            NameProblem::NameTooLong {
-                len: 400,
-                unit: LengthUnit::Bytes,
-                ..
-            }
-        ));
+        // APFS counts UTF-16 units, like exFAT.
+        assert!(ok(&e200, FsFamily::Apfs));
         assert!(matches!(
             err(&e200, FsFamily::Ext4),
             NameProblem::NameTooLong {

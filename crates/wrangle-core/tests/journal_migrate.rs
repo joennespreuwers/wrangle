@@ -23,12 +23,14 @@ fn v3_journal_migrates_with_its_jobs() {
             .unwrap()
             .job_id
     };
-    // Turn it back into a v3 journal: no `preexisting` column.
+    // Turn it back into a v3 journal: no `preexisting` column. Paused, so it
+    // can be resumed (a finished job can't).
     {
         let c = rusqlite::Connection::open(&db).unwrap();
         c.execute_batch(
             "ALTER TABLE file_dest DROP COLUMN preexisting; \
-             ALTER TABLE jobs DROP COLUMN report_json; PRAGMA user_version = 3;",
+             ALTER TABLE jobs DROP COLUMN report_json; PRAGMA user_version = 3; \
+             UPDATE jobs SET phase = 'paused';",
         )
         .unwrap();
     }

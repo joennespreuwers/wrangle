@@ -44,6 +44,19 @@ fn opt_ts(attrs: &[(String, String)], key: &str) -> Result<Option<Timestamp>> {
     attr(attrs, key).map(parse_timestamp).transpose()
 }
 
+/// The longest text inside one element (`ascmhl` refuses more than 10 MB
+/// too). Values in an MHL are paths, hashes and short descriptions.
+const MAX_TEXT: usize = 10 << 20;
+
+fn check_text(t: &str) -> Result<()> {
+    if t.len() > MAX_TEXT {
+        return Err(Error::Parse(format!(
+            "an element holds more than {MAX_TEXT} bytes of text"
+        )));
+    }
+    Ok(())
+}
+
 /// A tiny event pump: yields (start|end, local name, attributes, text).
 pub(crate) enum Ev {
     Start(String, Vec<(String, String)>),
@@ -100,10 +113,14 @@ impl<R: BufRead> Pump<R> {
                     let text = std::mem::take(&mut self.text);
                     return Ok(Some(Ev::End(local(e.name().as_ref())?, text)));
                 }
-                Event::Text(t) => self.text.push_str(&t.unescape().map_err(perr)?),
+                Event::Text(t) => {
+                    self.text.push_str(&t.unescape().map_err(perr)?);
+                    check_text(&self.text)?;
+                }
                 Event::CData(t) => {
                     self.text
                         .push_str(std::str::from_utf8(&t.into_inner()).map_err(perr)?);
+                    check_text(&self.text)?;
                 }
                 Event::Eof => {
                     if self.depth != 0 {

@@ -96,13 +96,13 @@ fn run(f: &Fixture, dests: [&str; 2], sign_off: Option<&str>) -> JobReport {
 }
 
 #[test]
-fn unknown_drives_count_as_one_without_a_sign_off() {
+fn unknown_drives_never_count_without_a_sign_off() {
     let f = fixture();
     let r = run(&f, ["USB_1", "USB_2"], None);
     assert_eq!(r.outcome, Outcome::Verified);
     let s = &r.safe_to_format;
     assert!(!s.safe);
-    assert_eq!(s.counted_copies, 1);
+    assert_eq!(s.counted_copies, 0);
     assert!(
         s.reasons
             .iter()
@@ -123,7 +123,7 @@ fn sign_off_counts_unknown_drives_and_is_recorded() {
     assert_eq!(s.unknown_devices_sign_off.as_deref(), Some("JS"));
     assert_eq!(
         s.counted_on_sign_off.len(),
-        1,
+        2,
         "{:?}",
         s.counted_on_sign_off
     );

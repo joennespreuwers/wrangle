@@ -14,13 +14,13 @@ use wrangle_api::endpoint::Endpoint;
 use wrangle_api::{
     code, method, CardListParams, CardRef, DaemonStatus, Empty, Event, Hello, HelloParams,
     JobDetail, JobInfo, JobRef, JobState, ListParams, OffloadRequest, Plan, PresetInfo, PresetName,
-    PresetSave, Progress, Refusal, RpcError, SearchParams, ShutdownParams, Started,
+    PresetSave, Progress, Refusal, ResumeParams, RpcError, SearchParams, ShutdownParams, Started,
     SubscribeParams, VerifyParams, VerifyRef, VerifyResult, VerifyStarted, VerifyState, VerifyTask,
     API_VERSION,
 };
 use wrangle_core::journal::{JobPhase, Journal};
 use wrangle_core::naming::Preset;
-use wrangle_core::{JobControl, JobError, JobReport, JobSpec, Outcome, RunOptions, Stage};
+use wrangle_core::{JobControl, JobError, JobReport, JobSpec, Moved, Outcome, RunOptions, Stage};
 use wrangle_report::{Format, Written};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -105,6 +105,55 @@ fn internal(e: impl std::fmt::Display) -> RpcError {
 }
 
 /// A folder verification this daemon runs or ran.
+/// The report formats a job was started with (all of them for jobs from
+/// before they were recorded).
+fn stored_formats(o: &wrangle_core::journal::JobOptions) -> Vec<Format> {
+    match &o.report_formats {
+        Some(f) => f.iter().filter_map(|x| x.parse().ok()).collect(),
+        None => Format::ALL.to_vec(),
+    }
+}
+
+/// A daemon stopped between storing a job's report and writing its files
+/// leaves the job without reports. Writes them for recent jobs whose report
+/// is missing from the report library.
+fn write_missing_reports(db: &Journal, cfg: &Config) {
+    let lib = cfg.endpoint.reports_dir();
+    let since = unix_now() - 30 * 86_400;
+    let Ok(reports) = db.reports_since(since) else {
+        return;
+    };
+    for (report, options) in reports {
+        // Only jobs that recorded their formats: older ones may have had
+        // reports turned off.
+        if options.report_formats.is_none() {
+            continue;
+        }
+        let formats = stored_formats(&options);
+        let Some(first) = formats.first() else {
+            continue;
+        };
+        let stem = wrangle_report::file_stem(&report);
+        if lib.join(format!("{stem}.{}", first.ext())).exists() {
+            continue;
+        }
+        eprintln!(
+            "wrangled: writing the missing reports of job {}",
+            report.job_id
+        );
+        wrangle_report::write_all(
+            &report,
+            &formats,
+            Some(&lib),
+            &wrangle_report::Meta::current(),
+        );
+    }
+}
+
+/// Finished jobs and verify tasks kept in memory (for `job.get`'s report
+/// paths and notes, and `verify.get`); older ones are only in the journal.
+const KEEP: usize = 64;
+
 struct Verify {
     task: Mutex<VerifyTask>,
     cancel: AtomicBool,
@@ -137,10 +186,15 @@ impl Daemon {
         for id in interrupted {
             eprintln!("wrangled: job {id} was interrupted; it can be resumed");
         }
+        write_missing_reports(&db, &cfg);
         Ok(Daemon {
             cfg,
             started_unix: unix_now(),
-            bus: Bus::default(),
+            bus: Bus::starting_at(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_micros() as u64),
+            ),
             jobs: Mutex::new(HashMap::new()),
             verifies: Mutex::new(HashMap::new()),
             clients: AtomicU32::new(0),
@@ -212,6 +266,16 @@ impl Daemon {
         self.maybe_wake();
     }
 
+    /// Waits up to `t` for connected clients to hang up, so the reply to a
+    /// `daemon.shutdown` (and any last event) reaches them before the
+    /// process exits.
+    pub(crate) fn let_clients_go(&self, t: Duration) {
+        let until = Instant::now() + t;
+        while self.clients.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub(crate) fn stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
     }
@@ -241,17 +305,62 @@ impl Daemon {
     // Jobs
     // -----------------------------------------------------------------
 
-    fn spawn_job(self: &Arc<Self>, live: Arc<Live>, spec: Option<JobSpec>) {
+    /// Forgets the oldest finished jobs and verify tasks beyond [`KEEP`]
+    /// (the journal still has every job), and threads that ended. Memory
+    /// stays bounded however long the daemon runs.
+    fn prune(&self) {
+        {
+            let mut jobs = self.jobs.lock().expect("jobs");
+            let mut done: Vec<(i64, String)> = jobs
+                .iter()
+                .filter_map(|(id, l)| {
+                    let st = l.st.lock().expect("job");
+                    (!active(st.state)).then(|| (st.created_unix, id.clone()))
+                })
+                .collect();
+            if done.len() > KEEP {
+                done.sort();
+                for (_, id) in &done[..done.len() - KEEP] {
+                    jobs.remove(id);
+                }
+            }
+        }
+        {
+            let mut vs = self.verifies.lock().expect("verifies");
+            let mut done: Vec<(u64, String)> = vs
+                .iter()
+                .filter(|(_, v)| v.task.lock().expect("task").state != VerifyState::Running)
+                .map(|(id, _)| {
+                    // `verify-<unix>-<counter>`: the counter orders them.
+                    let n = id.rsplit('-').next().and_then(|n| n.parse().ok());
+                    (n.unwrap_or(0), id.clone())
+                })
+                .collect();
+            if done.len() > KEEP {
+                done.sort();
+                for (_, id) in &done[..done.len() - KEEP] {
+                    vs.remove(id);
+                }
+            }
+        }
+        self.workers
+            .lock()
+            .expect("workers")
+            .retain(|h| !h.is_finished());
+    }
+
+    fn spawn_job(self: &Arc<Self>, live: Arc<Live>, spec: Option<JobSpec>, moved: Moved) {
+        self.prune();
         let d = Arc::clone(self);
         let h = std::thread::Builder::new()
             .name(format!("wrangled-job-{}", live.id))
-            .spawn(move || d.run_job(live, spec))
+            .spawn(move || d.run_job(live, spec, moved))
             .expect("spawn job thread");
         self.workers.lock().expect("workers").push(h);
         self.update_power();
     }
 
-    fn run_job(self: Arc<Self>, live: Arc<Live>, spec: Option<JobSpec>) {
+    fn run_job(self: Arc<Self>, live: Arc<Live>, spec: Option<JobSpec>, moved: Moved) {
         let res = match Journal::open(&self.cfg.endpoint.journal()) {
             Ok(mut j) => {
                 let opts = RunOptions {
@@ -262,7 +371,9 @@ impl Daemon {
                 let mut on_event = |e: &wrangle_core::Event| self.on_core_event(&live, e);
                 match &spec {
                     Some(s) => wrangle_core::start(s, &mut j, &opts, &mut on_event),
-                    None => wrangle_core::resume(&live.id, &mut j, &opts, &mut on_event),
+                    None => {
+                        wrangle_core::resume_moved(&live.id, &mut j, &opts, &moved, &mut on_event)
+                    }
                 }
             }
             Err(e) => Err(JobError::Journal(e)),
@@ -459,8 +570,22 @@ impl Daemon {
         self.jobs.lock().expect("jobs").get(id).cloned()
     }
 
+    /// Registers a new live job, unless its source is already in an active
+    /// job. Check and insert happen under one lock, so two calls at the same
+    /// moment can't both pass.
+    fn admit(&self, live: &Arc<Live>) -> Result<(), RpcError> {
+        let mut jobs = self.jobs.lock().expect("jobs");
+        Self::free_source(&jobs, &live.source)?;
+        jobs.insert(live.id.clone(), Arc::clone(live));
+        Ok(())
+    }
+
     fn check_free_source(&self, source: &Path) -> Result<(), RpcError> {
-        for l in self.jobs.lock().expect("jobs").values() {
+        Self::free_source(&self.jobs.lock().expect("jobs"), source)
+    }
+
+    fn free_source(jobs: &HashMap<String, Arc<Live>>, source: &Path) -> Result<(), RpcError> {
+        for l in jobs.values() {
             if l.source == source && active(l.st.lock().expect("job").state) {
                 return Err(err(
                     code::BUSY,
@@ -524,7 +649,8 @@ impl Daemon {
         if self.stopping() {
             return Err(err(code::BUSY, "the daemon is shutting down"));
         }
-        let r = self.resolve(&req)?;
+        let mut r = self.resolve(&req)?;
+        r.spec.report_formats = Some(r.formats.iter().map(|f| f.ext().to_string()).collect());
         let source =
             std::fs::canonicalize(&r.spec.source).unwrap_or_else(|_| r.spec.source.clone());
         self.check_free_source(&source)?;
@@ -547,10 +673,7 @@ impl Daemon {
                 stage_start: Instant::now(),
             }),
         });
-        self.jobs
-            .lock()
-            .expect("jobs")
-            .insert(id.clone(), Arc::clone(&live));
+        self.admit(&live)?;
         self.bus.publish(Event::JobState {
             job_id: id.clone(),
             state: JobState::Preparing,
@@ -558,14 +681,23 @@ impl Daemon {
             reason: None,
             refusal: None,
         });
-        self.spawn_job(live, Some(r.spec));
+        self.spawn_job(live, Some(r.spec), Moved::default());
         Ok(Started {
             job_id: id,
             notes: r.notes,
         })
     }
 
-    fn job_resume(self: &Arc<Self>, id: &str) -> Result<Started, RpcError> {
+    fn job_resume(self: &Arc<Self>, p: ResumeParams) -> Result<Started, RpcError> {
+        let id = p.job_id.as_str();
+        let moved = Moved {
+            source: p.source.map(PathBuf::from),
+            dests: p
+                .moved_destinations
+                .into_iter()
+                .map(|m| (m.destination as usize, PathBuf::from(m.path)))
+                .collect(),
+        };
         if self.stopping() {
             return Err(err(code::BUSY, "the daemon is shutting down"));
         }
@@ -581,16 +713,16 @@ impl Daemon {
             .load(id)
             .map_err(internal)?
             .ok_or_else(|| err(code::NOT_FOUND, format!("no such job: {id}")))?;
-        if data.job.phase == JobPhase::Cancelled {
-            return Err(err(code::CANNOT_RESUME, "the job was cancelled"));
+        if let Some(why) = data.why_not_resumable() {
+            return Err(err(code::CANNOT_RESUME, why));
         }
-        let source = std::fs::canonicalize(&data.job.source).unwrap_or(data.job.source.clone());
-        self.check_free_source(&source)?;
+        let source = moved.source.as_ref().unwrap_or(&data.job.source);
+        let source = std::fs::canonicalize(source).unwrap_or(source.clone());
         let live = Arc::new(Live {
             id: id.to_string(),
             source,
             control: JobControl::new(),
-            formats: Format::ALL.to_vec(),
+            formats: stored_formats(&data.job.options),
             st: Mutex::new(LiveState {
                 state: JobState::Preparing,
                 reason: None,
@@ -604,10 +736,18 @@ impl Daemon {
                 stage_start: Instant::now(),
             }),
         });
-        self.jobs
-            .lock()
-            .expect("jobs")
-            .insert(id.to_string(), Arc::clone(&live));
+        {
+            // One lock for both checks and the insert: two resumes of one job
+            // at the same moment start it once.
+            let mut jobs = self.jobs.lock().expect("jobs");
+            if let Some(l) = jobs.get(id) {
+                if active(l.st.lock().expect("job").state) {
+                    return Err(err(code::BUSY, format!("job {id} is already running")));
+                }
+            }
+            Self::free_source(&jobs, &live.source)?;
+            jobs.insert(id.to_string(), Arc::clone(&live));
+        }
         self.bus.publish(Event::JobState {
             job_id: id.to_string(),
             state: JobState::Preparing,
@@ -615,7 +755,7 @@ impl Daemon {
             reason: None,
             refusal: None,
         });
-        self.spawn_job(live, None);
+        self.spawn_job(live, None, moved);
         Ok(Started {
             job_id: id.to_string(),
             notes: Vec::new(),
@@ -656,15 +796,29 @@ impl Daemon {
         let phase = self.require_job(id)?;
         match phase {
             JobPhase::Paused | JobPhase::Running => {
-                self.db
-                    .lock()
-                    .expect("db")
-                    .set_phase(id, JobPhase::Cancelled, Some("cancelled"))
-                    .map_err(internal)?;
+                // The report of the last run said "paused": it ends as
+                // cancelled now.
+                let cancel = |r: &mut JobReport| {
+                    r.outcome = Outcome::Cancelled;
+                    r.reason = Some("cancelled".into());
+                };
+                {
+                    let mut db = self.db.lock().expect("db");
+                    db.set_phase(id, JobPhase::Cancelled, Some("cancelled"))
+                        .map_err(internal)?;
+                    if let Some(mut r) = db.report(id).map_err(internal)? {
+                        cancel(&mut r);
+                        db.save_report(&r).map_err(internal)?;
+                    }
+                }
                 if let Some(l) = self.live(id) {
                     let mut st = l.st.lock().expect("job");
                     st.state = JobState::Cancelled;
                     st.reason = Some("cancelled".into());
+                    st.exit_code = Some(Outcome::Cancelled.exit_code());
+                    if let Some(r) = st.report.as_mut() {
+                        cancel(r);
+                    }
                 }
                 self.bus.publish(Event::JobState {
                     job_id: id.to_string(),
@@ -918,6 +1072,7 @@ impl Daemon {
             }),
             cancel: AtomicBool::new(false),
         });
+        self.prune();
         self.verifies
             .lock()
             .expect("verifies")
@@ -1133,7 +1288,7 @@ impl Handler for DaemonHandler {
             method::JOB_PLAN => result(d.job_plan(params(p)?)?),
             method::JOB_START => result(d.job_start(params(p)?)?),
             method::JOB_PAUSE => result(d.job_pause(&params::<JobRef>(p)?.job_id)?),
-            method::JOB_RESUME => result(d.job_resume(&params::<JobRef>(p)?.job_id)?),
+            method::JOB_RESUME => result(d.job_resume(params::<ResumeParams>(p)?)?),
             method::JOB_CANCEL => result(d.job_cancel(&params::<JobRef>(p)?.job_id)?),
             method::JOB_LIST => {
                 let l: ListParams = params(p)?;
@@ -1152,15 +1307,12 @@ impl Handler for DaemonHandler {
             }
             method::CARD_STATUS => {
                 let c: CardRef = params(p)?;
-                let cards =
+                let card =
                     d.db.lock()
                         .expect("db")
-                        .cards(0, usize::MAX)
-                        .map_err(internal)?;
-                let card = cards
-                    .into_iter()
-                    .find(|x| x.fingerprint == c.fingerprint)
-                    .ok_or_else(|| err(code::NOT_FOUND, "no card with that fingerprint"))?;
+                        .card(&c.fingerprint)
+                        .map_err(internal)?
+                        .ok_or_else(|| err(code::NOT_FOUND, "no card with that fingerprint"))?;
                 result(card)
             }
             method::VOLUME_LIST => result(wrangle_io::volumes().map_err(internal)?),

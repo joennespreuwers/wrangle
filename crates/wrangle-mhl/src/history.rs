@@ -19,6 +19,34 @@ pub const ASCMHL_FOLDER: &str = "ascmhl";
 /// Name of the chain file inside the history folder.
 pub const CHAIN_FILE: &str = "ascmhl_chain.xml";
 
+/// The largest history file read (a generation or the chain). A card's
+/// generation lists a few thousand files in a few MB; this bounds the
+/// memory a crafted history can take.
+pub const MAX_MHL_FILE: u64 = 256 << 20;
+
+/// Generation numbers above this are refused: the next one must still fit.
+const MAX_GENERATION: u32 = 1_000_000;
+
+/// A regular file of at most [`MAX_MHL_FILE`] bytes: not a link, a FIFO or
+/// a device, which a crafted card could put in its history folder.
+fn check_mhl_file(p: &Path) -> Result<()> {
+    let m = fs::symlink_metadata(p).map_err(io_err(p))?;
+    if !m.is_file() {
+        return Err(Error::Parse(format!(
+            "{} is not a regular file",
+            p.display()
+        )));
+    }
+    if m.len() > MAX_MHL_FILE {
+        return Err(Error::Parse(format!(
+            "{} is {} bytes; history files over {MAX_MHL_FILE} bytes are not read",
+            p.display(),
+            m.len()
+        )));
+    }
+    Ok(())
+}
+
 /// One `.mhl` file of a history.
 #[derive(Debug, Clone)]
 pub struct Generation {
@@ -112,12 +140,20 @@ impl History {
             chain_present: false,
             index: HashMap::new(),
         };
-        if !dir.is_dir() {
-            return Ok(history);
+        match fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(Error::Parse(format!(
+                    "{} is a link: a history is never followed outside its folder",
+                    dir.display()
+                )))
+            }
+            _ => return Ok(history),
         }
 
         let chain_path = dir.join(CHAIN_FILE);
-        if chain_path.is_file() {
+        if fs::symlink_metadata(&chain_path).is_ok() {
+            check_mhl_file(&chain_path)?;
             let data = fs::read(&chain_path).map_err(io_err(&chain_path))?;
             history.chain = parse_chain(&data)?;
             history.chain_present = true;
@@ -137,8 +173,12 @@ impl History {
                 continue;
             };
             let path = entry.path();
-            if !path.is_file() {
-                continue;
+            check_mhl_file(&path)?;
+            if number > MAX_GENERATION {
+                return Err(Error::Parse(format!(
+                    "{}: generation number {number} is too large",
+                    path.display()
+                )));
             }
             let file = fs::File::open(&path).map_err(io_err(&path))?;
             let mut tee = C4Tee::new(file);
@@ -207,6 +247,56 @@ impl History {
 
     pub fn next_generation_number(&self) -> u32 {
         self.generations.last().map_or(1, |g| g.number + 1)
+    }
+
+    /// Completes a generation write that was interrupted after the
+    /// generation file was moved into place but before the chain listed it
+    /// (a crash or power loss in between). The file was complete and flushed
+    /// before its rename, so it is chained as it is. Only the newest
+    /// generation, numbered right after the chained ones, is completed this
+    /// way; any other problem is left for [`History::chain_issues`] to
+    /// report. Returns whether the chain was changed.
+    pub fn complete_interrupted_write(&mut self) -> Result<bool> {
+        let issues = self.chain_issues();
+        let unchained: Vec<&str> = issues
+            .iter()
+            .filter_map(|i| match i {
+                ChainIssue::UnchainedGeneration { file } => Some(file.as_str()),
+                _ => None,
+            })
+            .collect();
+        let others = issues.iter().any(|i| {
+            !matches!(
+                i,
+                ChainIssue::UnchainedGeneration { .. } | ChainIssue::MissingChainFile
+            )
+        });
+        let Some(last) = self.generations.last() else {
+            return Ok(false);
+        };
+        let chained_max = self
+            .generations
+            .iter()
+            .filter(|g| self.chain.iter().any(|e| e.path == g.file_name))
+            .map(|g| g.number)
+            .max()
+            .unwrap_or(0);
+        if others || unchained != [last.file_name.as_str()] || last.number != chained_max + 1 {
+            return Ok(false);
+        }
+        let mut chain = self.chain.clone();
+        chain.push(ChainEntry {
+            sequence_nr: Some(last.number),
+            path: last.file_name.clone(),
+            format: "c4".to_string(),
+            value: last.c4.clone(),
+        });
+        let dir = self.ascmhl_dir();
+        write_atomic(&dir.join(CHAIN_FILE), &write_chain(&chain)?)?;
+        sync_dir(&dir);
+        self.chain = chain;
+        self.chain_present = true;
+        Ok(true)
     }
 
     /// Checks the chain file against the generation files on disk.
@@ -288,18 +378,21 @@ impl History {
     /// All recorded entries for `path` across generations, oldest first,
     /// following renames (`previousPath`) in both directions.
     fn entries_for(&self, path: &str) -> Vec<(u32, &MediaHash)> {
+        // Sets, not lists: a crafted history with many duplicate entries must
+        // not make this quadratic.
         let mut keys: Vec<&str> = vec![path];
+        let mut seen_keys: std::collections::HashSet<&str> = [path].into_iter().collect();
         let mut i = 0;
-        let mut at: Vec<(u32, u32)> = Vec::new();
+        let mut at: std::collections::HashSet<(u32, u32)> = Default::default();
         while i < keys.len() {
             if let Some(list) = self.index.get(keys[i]) {
                 for &(gi, ei) in list {
-                    if !at.contains(&(gi, ei)) {
-                        at.push((gi, ei));
+                    if !at.insert((gi, ei)) {
+                        continue;
                     }
                     let m = &self.generations[gi as usize].hash_list.hashes[ei as usize];
                     for k in std::iter::once(m.path.as_str()).chain(m.previous_path.as_deref()) {
-                        if !keys.contains(&k) {
+                        if seen_keys.insert(k) {
                             keys.push(k);
                         }
                     }
@@ -307,6 +400,7 @@ impl History {
             }
             i += 1;
         }
+        let mut at: Vec<(u32, u32)> = at.into_iter().collect();
         at.sort_unstable();
         at.into_iter()
             .map(|(gi, ei)| {
@@ -430,6 +524,7 @@ impl History {
         let file_name = self.next_file_name(&header);
         let dir = self.ascmhl_dir();
         fs::create_dir_all(&dir).map_err(io_err(&dir))?;
+        remove_stale_temps(&dir);
         let path = dir.join(&file_name);
         if path.exists() {
             return Err(Error::Io {
@@ -595,7 +690,7 @@ pub fn locate_history(root: &Path, path: &str) -> Option<(PathBuf, String)> {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     // The last component is the file itself.
     for depth in (0..parts.len()).rev() {
-        let dir = crate::model::local_path(root, &parts[..depth].join("/"));
+        let dir = crate::model::local_path(root, &parts[..depth].join("/"))?;
         if dir.join(ASCMHL_FOLDER).is_dir() {
             return Some((dir, parts[depth..].join("/")));
         }
@@ -619,6 +714,21 @@ pub(crate) fn hash_eq(format: &str, a: &str, b: &str) -> bool {
         a.trim() == b.trim()
     } else {
         a.trim().eq_ignore_ascii_case(b.trim())
+    }
+}
+
+/// Temp files of a write that was interrupted (`*.mhl.tmp`, the chain's
+/// `.tmp`): only this crate makes them, and a new write is starting.
+fn remove_stale_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let n = name.to_string_lossy();
+        if n.ends_with(".mhl.tmp") || n == format!("{CHAIN_FILE}.tmp") {
+            let _ = fs::remove_file(e.path());
+        }
     }
 }
 

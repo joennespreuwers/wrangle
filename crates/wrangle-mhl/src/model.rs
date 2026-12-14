@@ -97,13 +97,20 @@ pub fn mhl_path(path: &Path) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-/// Turns an MHL (`/`-separated) relative path into a native path under `root`.
-pub fn local_path(root: &Path, mhl_path: &str) -> PathBuf {
+/// Turns an MHL (`/`-separated) relative path into a native path under
+/// `root`. `None` when it would leave `root`: a `..` part, or a part that
+/// is a path of its own on this system (`C:`, `\\server`). A history can
+/// come from anywhere; nothing in it may point outside its folder.
+pub fn local_path(root: &Path, mhl_path: &str) -> Option<PathBuf> {
     let mut p = root.to_path_buf();
     for part in mhl_path.split('/').filter(|s| !s.is_empty() && *s != ".") {
-        p.push(part);
+        let mut c = Path::new(part).components();
+        match (c.next(), c.next()) {
+            (Some(Component::Normal(n)), None) if n == part => p.push(part),
+            _ => return None,
+        }
     }
-    p
+    Some(p)
 }
 
 /// Result of a hash comparison, recorded per hash value.
@@ -418,7 +425,10 @@ mod tests {
 
     #[test]
     fn local_paths() {
-        let p = local_path(Path::new("root"), "a/b/c.mov");
+        let p = local_path(Path::new("root"), "a/b/c.mov").unwrap();
+        for bad in ["../x", "a/../../x", ".."] {
+            assert_eq!(local_path(Path::new("root"), bad), None, "{bad}");
+        }
         assert_eq!(p, Path::new("root").join("a").join("b").join("c.mov"));
     }
 }

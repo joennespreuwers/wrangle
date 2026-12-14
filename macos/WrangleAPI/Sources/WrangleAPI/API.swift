@@ -6,7 +6,7 @@ import Foundation
 
 public enum WrangleAPI {
     /// The API version these types implement.
-    public static let version = "1.1.0"
+    public static let version = "1.2.0"
 }
 
 /// A daemon method with its parameter and result types.
@@ -33,7 +33,7 @@ public enum Methods {
     /// Pause a running job at the next safe point; it stays resumable.
     public static let jobPause = APIMethod<JobRef, Empty>("job.pause")
     /// Continue a paused, interrupted or partial job.
-    public static let jobResume = APIMethod<JobRef, Started>("job.resume")
+    public static let jobResume = APIMethod<ResumeParams, Started>("job.resume")
     /// Stop a job for good (a paused one too).
     public static let jobCancel = APIMethod<JobRef, Empty>("job.cancel")
     /// Recent jobs, most recent first.
@@ -1299,6 +1299,30 @@ public struct ListParams: Codable, Sendable, Equatable {
     }
 }
 
+/// A destination drive at a new path.
+public struct MovedDestination: Codable, Sendable, Equatable {
+    /// Index of the destination in the job, from 0 (as in events).
+    public var destination: UInt32
+    /// The folder that holds the card folder now (as given to `offload -d`).
+    public var path: String
+
+    public init(destination: UInt32, path: String) {
+        self.destination = destination
+        self.path = path
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case destination = "destination"
+        case path = "path"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.destination = try c.decode(UInt32.self, forKey: .destination)
+        self.path = try c.decode(String.self, forKey: .path)
+    }
+}
+
 /// `job.plan` / `job.start`: an offload, exactly as the CLI's `offload`
 /// options describe it. Fields left out come from the preset, then the
 /// defaults.
@@ -1943,6 +1967,36 @@ public struct ReportWritten: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.path = try c.decode(String.self, forKey: .path)
         self.error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+/// Parameters of `job.resume` (API 1.2): a job id, plus where the card or
+/// drives are mounted now when they moved since the job ran.
+public struct ResumeParams: Codable, Sendable, Equatable {
+    public var jobId: String
+    /// The card's mount path now, when it came back at another path
+    /// (`/Volumes/NO NAME 1`). It must still be the same card.
+    public var source: String?
+    /// Destination drives that are mounted at another path now.
+    public var movedDestinations: [MovedDestination]?
+
+    public init(jobId: String, source: String? = nil, movedDestinations: [MovedDestination]? = nil) {
+        self.jobId = jobId
+        self.source = source
+        self.movedDestinations = movedDestinations
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case jobId = "job_id"
+        case source = "source"
+        case movedDestinations = "moved_destinations"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.jobId = try c.decode(String.self, forKey: .jobId)
+        self.source = try c.decodeIfPresent(String.self, forKey: .source)
+        self.movedDestinations = try c.decodeIfPresent([MovedDestination].self, forKey: .movedDestinations)
     }
 }
 
@@ -2624,8 +2678,13 @@ public enum Warning: Codable, Sendable, Equatable {
     case slowDrive(WarningSlowDrive)
     /// Symlinks on the source are not followed or copied.
     case symlinksSkipped(WarningSymlinksSkipped)
+    /// Sockets, FIFOs or device files on the source: not copied.
+    case specialFilesSkipped(WarningSpecialFilesSkipped)
     /// Zero-byte files are often a camera fault (plan §5.2).
     case zeroByteFiles(WarningZeroByteFiles)
+    /// The source holds no files to copy (all ignored, or nothing there):
+    /// often the wrong folder, or a card that did not mount fully.
+    case emptySource(WarningEmptySource)
     /// The card folder already exists on a destination: Wrangle copies into
     /// it, re-hashing the files already there instead of trusting them.
     case merging(WarningMerging)
@@ -2646,7 +2705,9 @@ public enum Warning: Codable, Sendable, Equatable {
         case .mhlNotWritten(_): return "mhl_not_written"
         case .slowDrive(_): return "slow_drive"
         case .symlinksSkipped(_): return "symlinks_skipped"
+        case .specialFilesSkipped(_): return "special_files_skipped"
         case .zeroByteFiles(_): return "zero_byte_files"
+        case .emptySource(_): return "empty_source"
         case .merging(_): return "merging"
         case .unrecognized(let t): return t
         }
@@ -2664,7 +2725,9 @@ public enum Warning: Codable, Sendable, Equatable {
         case "mhl_not_written": self = .mhlNotWritten(try WarningMhlNotWritten(from: decoder))
         case "slow_drive": self = .slowDrive(try WarningSlowDrive(from: decoder))
         case "symlinks_skipped": self = .symlinksSkipped(try WarningSymlinksSkipped(from: decoder))
+        case "special_files_skipped": self = .specialFilesSkipped(try WarningSpecialFilesSkipped(from: decoder))
         case "zero_byte_files": self = .zeroByteFiles(try WarningZeroByteFiles(from: decoder))
+        case "empty_source": self = .emptySource(try WarningEmptySource(from: decoder))
         case "merging": self = .merging(try WarningMerging(from: decoder))
         default: self = .unrecognized(tag)
         }
@@ -2681,7 +2744,9 @@ public enum Warning: Codable, Sendable, Equatable {
         case .mhlNotWritten(let v): try v.encode(to: encoder)
         case .slowDrive(let v): try v.encode(to: encoder)
         case .symlinksSkipped(let v): try v.encode(to: encoder)
+        case .specialFilesSkipped(let v): try v.encode(to: encoder)
         case .zeroByteFiles(let v): try v.encode(to: encoder)
+        case .emptySource(let v): try v.encode(to: encoder)
         case .merging(let v): try v.encode(to: encoder)
         case .unrecognized: break
         }
@@ -3229,6 +3294,25 @@ public struct WarningDestinationOnSourceDevice: Codable, Sendable, Equatable {
     }
 }
 
+/// The source holds no files to copy (all ignored, or nothing there):
+/// often the wrong folder, or a card that did not mount fully.
+public struct WarningEmptySource: Codable, Sendable, Equatable {
+    public var ignored: Int
+
+    public init(ignored: Int) {
+        self.ignored = ignored
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ignored = "ignored"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ignored = try c.decode(Int.self, forKey: .ignored)
+    }
+}
+
 /// The card folder already exists on a destination: Wrangle copies into
 /// it, re-hashing the files already there instead of trusting them.
 public struct WarningMerging: Codable, Sendable, Equatable {
@@ -3373,6 +3457,28 @@ public struct WarningSourceHistory: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.folders = try c.decode([String].self, forKey: .folders)
         self.addedAlgos = try c.decode([String].self, forKey: .addedAlgos)
+    }
+}
+
+/// Sockets, FIFOs or device files on the source: not copied.
+public struct WarningSpecialFilesSkipped: Codable, Sendable, Equatable {
+    public var count: Int
+    public var examples: [String]
+
+    public init(count: Int, examples: [String]) {
+        self.count = count
+        self.examples = examples
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case count = "count"
+        case examples = "examples"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.count = try c.decode(Int.self, forKey: .count)
+        self.examples = try c.decode([String].self, forKey: .examples)
     }
 }
 

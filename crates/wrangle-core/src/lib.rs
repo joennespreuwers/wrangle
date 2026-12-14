@@ -22,7 +22,8 @@ mod speed;
 mod verify;
 mod verify_folder;
 
-pub use engine::{preview, resume, start, Preview};
+pub use engine::{preview, resume, resume_moved, start, Moved, Preview};
+pub use mhl::chain_grew_from;
 pub use preflight::{PreflightError, Warning};
 pub use safe::SafeToFormat;
 pub use scan::{ScanEntry, DEFAULT_IGNORE};
@@ -150,6 +151,10 @@ pub struct JobSpec {
     /// File/dir names skipped as OS junk. Matched on the final path component;
     /// a trailing `*` is a prefix match.
     pub ignore: Vec<String>,
+    /// Report formats the caller writes when the job ends (`txt`, `csv`,
+    /// `json`), kept in the journal so a resume, or a daemon that restarted
+    /// before writing them, writes the same ones. `None`: not recorded.
+    pub report_formats: Option<Vec<String>>,
     /// Size of each I/O buffer.
     pub chunk_size: usize,
     /// Number of I/O buffers (bounds memory: `chunk_size * buffers`).
@@ -177,6 +182,7 @@ impl JobSpec {
             existing: ExistingFolder::Merge,
             unknown_devices_sign_off: None,
             ignore: DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect(),
+            report_formats: None,
             chunk_size: 8 << 20,
             buffers: 16,
         }
