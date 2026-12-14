@@ -5,11 +5,6 @@ copies a camera card to several drives at once, verifies every copy against
 what is really on the media, writes ASC MHL, and tells you when the card is
 **safe to format**. It runs on macOS, Linux and Windows.
 
-> [!WARNING]
-> **Early release.** Wrangle is new. Don't use it as your only offload tool
-> on a paid shoot yet: run it alongside your current one. See the
-> [roadmap](plan.md).
-
 ## Features
 
 **Copy**
@@ -103,8 +98,9 @@ what is really on the media, writes ASC MHL, and tells you when the card is
   SSH session, doesn't stop an offload: `wrangle status` lists jobs and
   `wrangle watch <job>` picks one up again.
 - The CLI and the upcoming macOS app use the same
-  [daemon API](docs/API.md) (JSON-RPC, frozen at 1.0, generated Swift
-  types). Your own tools can use it too.
+  [daemon API](https://github.com/joennespreuwers/wrangle/blob/main/docs/API.md)
+  (JSON-RPC, version 1.2, generated Swift types). It only grows: a client
+  written for 1.0 keeps working. Your own tools can use it too.
 
 ## Usage
 
@@ -134,9 +130,9 @@ written), `5` paused or cancelled (resume). Exit `0` does not by itself mean
 SAFE TO FORMAT: check the verdict (or `safe_to_format` in `--json`).
 
 The exact verification algorithm, and the test that proves the cache bypass
-works, are in [`docs/VERIFICATION.md`](docs/VERIFICATION.md). Benchmarks,
+works, are in [`docs/VERIFICATION.md`](https://github.com/joennespreuwers/wrangle/blob/main/docs/VERIFICATION.md). Benchmarks,
 including where Wrangle is slower, are in
-[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+[`docs/BENCHMARKS.md`](https://github.com/joennespreuwers/wrangle/blob/main/docs/BENCHMARKS.md).
 
 ## Install
 
@@ -197,4 +193,4 @@ Issues labelled `data-integrity` block releases.
 
 ## Licence
 
-[Mozilla Public License 2.0](LICENSE).
+[Mozilla Public License 2.0](https://github.com/joennespreuwers/wrangle/blob/main/LICENSE).
