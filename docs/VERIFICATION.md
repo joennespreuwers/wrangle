@@ -4,7 +4,7 @@ This page describes exactly what Wrangle does before it calls a file
 "verified", and a card "SAFE TO FORMAT". If the code and this page disagree,
 that is a data-integrity bug.
 
-Status: **0.3.2**. Covers the copy, verify, journal and resume
+Status: **0.3.3**. Covers the copy, verify, journal and resume
 stages, ASC MHL, and the SAFE TO FORMAT rule.
 
 ## 1. Copy: read once, write N times

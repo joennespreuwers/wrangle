@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "wrangle"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "clap",
  "ctrlc",
@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "wrangle-api"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "crossbeam-channel",
  "interprocess",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "wrangle-api-gen"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -1588,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "wrangle-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "caseless",
  "chrono",
@@ -1610,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "wrangle-hash"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "md-5",
  "schemars",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "wrangle-io"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -1636,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "wrangle-mhl"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "gethostname",
@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "wrangle-report"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "gethostname",
@@ -1666,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "wrangled"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "crossbeam-channel",
  "ctrlc",
