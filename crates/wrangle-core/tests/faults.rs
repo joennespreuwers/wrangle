@@ -519,7 +519,7 @@ impl Run {
         self.report
             .files
             .iter()
-            .find(|f| f.path.ends_with(suffix))
+            .find(|f| slashed(&f.path).ends_with(suffix))
             .unwrap_or_else(|| panic!("{suffix} not in report"))
     }
 }
@@ -653,7 +653,12 @@ fn assert_not_safe(r: &Run) {
 }
 
 fn assert_others_verified(r: &Run, except: &str) {
-    for file in r.report.files.iter().filter(|f| !f.path.ends_with(except)) {
+    for file in r
+        .report
+        .files
+        .iter()
+        .filter(|f| !slashed(&f.path).ends_with(except))
+    {
         assert!(
             file.destinations
                 .iter()
@@ -1108,11 +1113,15 @@ fn inline_mode_never_claims_verified_or_safe() {
 /// slow-drive warnings as (destination, stage).
 fn slow_run(dev: &str, at: u64) -> (Run, Vec<(Option<usize>, wrangle_core::Stage)>) {
     let f = fixture();
-    let io = FaultIo::new(&f.base, vec![]).slow_at(dev, at, Duration::from_millis(100));
+    // 64 KiB per 200 ms is about 330 KB/s: well under the floor, while a
+    // healthy drive on a busy CI runner stays well above it. The "slower
+    // than earlier" rule is off: a short stall of a loaded runner trips it.
+    let io = FaultIo::new(&f.base, vec![]).slow_at(dev, at, Duration::from_millis(200));
     let mut o = opts(&io);
     o.slow_drive = SlowDrive {
-        window: Duration::from_millis(400),
-        floor: 1e6,
+        window: Duration::from_millis(1200),
+        floor: 6e5,
+        drop: f64::INFINITY,
         min_file: 64 << 10,
         ..SlowDrive::default()
     };
@@ -1322,7 +1331,7 @@ fn run_with_deadline(
 fn file_index(r: &JobReport, suffix: &str) -> usize {
     r.files
         .iter()
-        .position(|f| f.path.ends_with(suffix))
+        .position(|f| slashed(&f.path).ends_with(suffix))
         .unwrap()
 }
 
@@ -1420,10 +1429,7 @@ fn a_hung_destination_does_not_block_pause_while_copying() {
     {
         let dev = Arc::clone(&dev);
         *io.hook.lock().unwrap() = Some(Box::new(move |p, reading| {
-            if !reading
-                && p.to_string_lossy().contains(&format!("{D1}/"))
-                && p.to_string_lossy().contains(TARGET)
-            {
+            if !reading && slashed(p).contains(&format!("{D1}/")) && slashed(p).contains(TARGET) {
                 dev.hang.store(true, Ordering::SeqCst);
             }
         }));
@@ -1451,7 +1457,7 @@ fn a_hung_destination_does_not_block_cancel_while_verifying() {
     {
         let dev = Arc::clone(&dev);
         *io.hook.lock().unwrap() = Some(Box::new(move |p, reading| {
-            if reading && p.to_string_lossy().contains(&format!("{D2}/")) {
+            if reading && slashed(p).contains(&format!("{D2}/")) {
                 dev.hang.store(true, Ordering::SeqCst);
             }
         }));
@@ -1586,7 +1592,7 @@ fn several_algorithms_still_catch_a_bad_write() {
 fn after_last_read(io: &Arc<FaultIo>, act: impl Fn() + Send + Sync + 'static) {
     let done = AtomicBool::new(false);
     *io.hook.lock().unwrap() = Some(Box::new(move |p, reading| {
-        let s = p.to_string_lossy();
+        let s = slashed(p);
         if !reading
             && s.contains(&format!("{D2}/"))
             && s.contains("EMPTY.BIN")
@@ -1752,7 +1758,7 @@ fn written_copies_damaged_while_paused_are_caught_on_resume() {
     let c = o.control.clone();
     // Pause as soon as the readback starts.
     *io.hook.lock().unwrap() = Some(Box::new(move |p, reading| {
-        if reading && p.to_string_lossy().contains(&format!("{D1}/")) {
+        if reading && slashed(p).contains(&format!("{D1}/")) {
             c.pause();
         }
     }));
@@ -1785,7 +1791,7 @@ fn cancel_mid_copy_claims_nothing_and_leaves_no_temp_files() {
     let o = opts(&io);
     let c = o.control.clone();
     *io.hook.lock().unwrap() = Some(Box::new(move |p, reading| {
-        if !reading && p.to_string_lossy().contains(TARGET) {
+        if !reading && slashed(p).contains(TARGET) {
             c.cancel();
         }
     }));
@@ -1808,4 +1814,10 @@ fn cancel_mid_copy_claims_nothing_and_leaves_no_temp_files() {
             );
         }
     }
+}
+
+/// A path with `/` separators on every system, for comparing against the
+/// literal paths in these tests.
+fn slashed(p: impl AsRef<Path>) -> String {
+    p.as_ref().to_string_lossy().replace('\\', "/")
 }

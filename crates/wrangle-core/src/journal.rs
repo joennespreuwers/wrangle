@@ -1006,6 +1006,9 @@ impl Journal {
                 }
                 '*' => pat.push('%'),
                 '?' => pat.push('_'),
+                // Paths are stored with the system's separator: on Windows a
+                // `/` in the query (`CLIPS/A001*`) means `\`.
+                '/' if cfg!(windows) => pat.push_str("\\\\"),
                 c => pat.push(c),
             }
         }
@@ -1025,7 +1028,8 @@ impl Journal {
         )?;
         // A pattern without a folder (`IMG_000?.CR3`) matches the file name
         // in any folder too, not only a file at the card's top level.
-        let in_any_folder = if glob && !query.contains('/') {
+        let has_folder = query.contains('/') || (cfg!(windows) && query.contains('\\'));
+        let in_any_folder = if glob && !has_folder {
             // Paths are stored with the system's separator; `\` is the
             // LIKE escape character, so it is written twice.
             let sep = if cfg!(windows) { "\\\\" } else { "/" };
