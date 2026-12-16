@@ -265,3 +265,24 @@ fn since_seq_from_a_previous_daemon_is_reported_as_missed() {
         last - 1
     );
 }
+
+#[test]
+fn a_dropped_client_closes_its_connection() {
+    let e = env();
+    let _d = daemon(&e);
+    let mut watcher = client(&e);
+    drop(client(&e));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let s: DaemonStatus = watcher.call(method::DAEMON_STATUS, &Empty {}).unwrap();
+        if s.clients == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} clients: a dropped Client kept its connection open",
+            s.clients
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

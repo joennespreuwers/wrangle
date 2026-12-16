@@ -61,11 +61,51 @@ enum Incoming {
 
 pub struct Client {
     stream: Arc<Stream>,
+    /// The thread that reads the daemon's lines; ended on drop.
+    reader: Option<std::thread::JoinHandle<()>>,
     rx: Receiver<Incoming>,
     events: VecDeque<EventEnvelope>,
     next_id: u64,
     /// The daemon's answer to `api.hello`.
     pub hello: Hello,
+}
+
+impl Drop for Client {
+    /// Closes the connection. The reader thread holds the stream too and
+    /// would wait for the daemon forever, keeping the connection (and, on
+    /// Windows, the daemon's pipe instance) open: its read is ended first.
+    fn drop(&mut self) {
+        let Some(reader) = self.reader.take() else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsFd, AsRawFd};
+            let Stream::UdSocket(s) = &*self.stream;
+            // SAFETY: a valid socket, still owned by `self.stream`.
+            unsafe { libc::shutdown(s.as_fd().as_raw_fd(), libc::SHUT_RDWR) };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsHandle, AsRawHandle};
+            use windows_sys::Win32::System::IO::{CancelIoEx, CancelSynchronousIo};
+            let Stream::NamedPipe(s) = &*self.stream;
+            let until = Instant::now() + Duration::from_secs(1);
+            // A read that starts just after a cancel would block again, so
+            // cancel until the thread is gone.
+            while !reader.is_finished() && Instant::now() < until {
+                // SAFETY: valid handles, owned by `self.stream` and `reader`.
+                unsafe {
+                    CancelIoEx(s.as_handle().as_raw_handle() as _, std::ptr::null());
+                    CancelSynchronousIo(reader.as_raw_handle() as _);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if reader.is_finished() {
+            let _ = reader.join();
+        }
+    }
 }
 
 impl Client {
@@ -75,7 +115,7 @@ impl Client {
         let stream = Arc::new(stream);
         let (tx, rx) = crossbeam_channel::unbounded();
         let reader = Arc::clone(&stream);
-        std::thread::Builder::new()
+        let reader = std::thread::Builder::new()
             .name("wrangle-client-reader".into())
             .spawn(move || {
                 let mut r = BufReader::new(&*reader);
@@ -100,6 +140,7 @@ impl Client {
             .map_err(ClientError::Io)?;
         let mut c = Client {
             stream,
+            reader: Some(reader),
             rx,
             events: VecDeque::new(),
             next_id: 1,

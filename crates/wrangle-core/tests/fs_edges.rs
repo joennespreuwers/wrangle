@@ -208,6 +208,8 @@ fn a_name_that_passes_preflight_can_be_written() {
 }
 
 #[test]
+// Windows itself refuses to create these folders, so no card there has them.
+#[cfg_attr(windows, ignore = "Windows cannot create these folder names")]
 fn the_source_folder_name_is_checked_on_exfat() {
     for bad in ["CON", "AUX.mov", "A001.", "A:01"] {
         let (f, src) = fx(bad, "A001C001.MXF");
