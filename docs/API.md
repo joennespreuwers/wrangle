@@ -1,6 +1,6 @@
 # The Wrangle daemon API
 
-**Version 1.2.0.** Frozen since 1.0.0: it only grows. Offloads run in the Wrangle daemon, `wrangled`.
+**Version 1.3.0.** Frozen since 1.0.0: it only grows. Offloads run in the Wrangle daemon, `wrangled`.
 The `wrangle` CLI and the macOS app are both clients of this API, and so can
 your own scripts and tools. Anything a client can do, it does through this
 API.
@@ -83,7 +83,7 @@ The first call on every connection must be `api.hello`:
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"api.hello","params":{"client":"my-tool 0.3","api_version":"1.0.0"}}
-{"jsonrpc":"2.0","id":1,"result":{"api_version":"1.2.0","daemon_version":"0.3.3","pid":4242,"data_dir":"/Users/me/Library/Application Support/Wrangle"}}
+{"jsonrpc":"2.0","id":1,"result":{"api_version":"1.3.0","daemon_version":"0.4.0","pid":4242,"data_dir":"/Users/me/Library/Application Support/Wrangle"}}
 ```
 
 The call fails with `VERSION_MISMATCH` (-32003) when the major versions
