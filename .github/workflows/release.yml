@@ -1,0 +1,127 @@
+# Builds the official binaries. A version tag (v0.4.0) publishes them as a
+# GitHub release; a manual run only builds and tests them.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # One file for Apple Silicon and Intel.
+          - name: universal-apple-darwin
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+          # Static (musl), so they run on any distribution, however old.
+          - name: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-musl
+          - name: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-musl
+          - name: x86_64-pc-windows-msvc
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # No separate Visual C++ runtime needed.
+      - if: runner.os == 'Windows'
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          for t in $(echo "${{ matrix.targets }}" | tr ',' ' '); do
+            cargo build --release --locked -p wrangle --target "$t"
+          done
+
+      - name: Package
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "wrangle") | .version')
+          dir="wrangle-v$version-${{ matrix.name }}"
+          mkdir -p "$dir" dist
+          cp README.md LICENSE "$dir/"
+          case "$RUNNER_OS" in
+            macOS)
+              for b in wrangle wrangled; do
+                lipo -create -output "$dir/$b" \
+                  "target/aarch64-apple-darwin/release/$b" \
+                  "target/x86_64-apple-darwin/release/$b"
+                codesign --force --sign - "$dir/$b"
+              done
+              tar -czf "dist/$dir.tar.gz" "$dir" ;;
+            Linux)
+              cp target/${{ matrix.targets }}/release/{wrangle,wrangled} "$dir/"
+              strip "$dir/wrangle" "$dir/wrangled"
+              tar -czf "dist/$dir.tar.gz" "$dir" ;;
+            Windows)
+              cp target/${{ matrix.targets }}/release/{wrangle,wrangled}.exe "$dir/"
+              7z a "dist/$dir.zip" "$dir" ;;
+          esac
+          echo "DIR=$dir" >> "$GITHUB_ENV"
+
+      # The packaged binaries must do a real, verified offload.
+      - name: Smoke test
+        run: |
+          export WRANGLE_HOME="$PWD/smoke/home"
+          mkdir -p smoke/A001/CLIPS smoke/out
+          head -c 5000000 /dev/urandom > smoke/A001/CLIPS/C001.MOV
+          "$DIR/wrangle" --version
+          "$DIR/wrangle" offload smoke/A001 --dest smoke/out
+          cmp smoke/A001/CLIPS/C001.MOV smoke/out/A001/CLIPS/C001.MOV
+          "$DIR/wrangle" verify smoke/out/A001
+          "$DIR/wrangle" daemon stop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: The tag must be the version that was built
+        run: test "$(ls dist | grep -c "^wrangle-$GITHUB_REF_NAME-")" = 4
+      - run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      # Proves on GitHub that this workflow built the files from this commit.
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Wrangle ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
