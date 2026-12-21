@@ -392,6 +392,7 @@ fn a_selection_must_be_plain_paths_that_exist_on_the_card() {
     fs::write(f.src.join(".DS_Store"), b"x").unwrap();
     let mut j = Journal::in_memory().unwrap();
     let outside = f.base.join("secret.txt").display().to_string();
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut bad = vec![
         "../secret.txt",
         "",

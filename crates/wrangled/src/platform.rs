@@ -11,6 +11,18 @@ pub struct InstanceLock {
     _file: File,
 }
 
+#[cfg(unix)]
+impl Drop for InstanceLock {
+    /// Unlocks explicitly. Closing the file is not enough: a child process
+    /// being started right now (`hostname`, `sw_vers`) holds a copy of it
+    /// until its exec, and the lock with it.
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: a valid open file descriptor.
+        unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 impl InstanceLock {
     /// `Ok(None)`: another daemon holds it.
     pub fn try_acquire(path: &Path) -> io::Result<Option<InstanceLock>> {
@@ -237,5 +249,21 @@ mod imp {
         pub fn take() -> std::io::Result<Assertion> {
             Ok(Assertion)
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_lock_is_free_even_while_a_child_holds_a_copy_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("lock");
+        let lock = InstanceLock::try_acquire(&p).unwrap().unwrap();
+        assert!(InstanceLock::try_acquire(&p).unwrap().is_none());
+        let _copy = lock._file.try_clone().unwrap();
+        drop(lock);
+        assert!(InstanceLock::try_acquire(&p).unwrap().is_some());
     }
 }
