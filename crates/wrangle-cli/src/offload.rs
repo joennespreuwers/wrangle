@@ -17,8 +17,16 @@ use wrangle_core::naming::Preset;
 
 #[derive(Args)]
 pub struct OffloadArgs {
-    /// The card or folder to offload, e.g. /Volumes/A001.
-    source: PathBuf,
+    /// The card or folder to offload, e.g. /Volumes/A001. Or one or more
+    /// files: they go into a folder named after the folder that holds them
+    /// (see `--name`), and the card is never reported SAFE TO FORMAT.
+    #[arg(required = true, value_name = "SOURCE")]
+    source: Vec<PathBuf>,
+    /// Copy only this file or folder of the source, e.g.
+    /// --only CLIPS/A001C003.MOV. It keeps its place in the card folder, so
+    /// the rest of the card can be added later. Repeatable.
+    #[arg(long, value_name = "PATH")]
+    only: Vec<PathBuf>,
     /// A destination folder. Repeat for more copies. Added to the preset's
     /// (presets can also name drives by volume label or UUID; see
     /// `wrangle volumes`).
@@ -87,6 +95,76 @@ pub struct OffloadArgs {
     chunk_mib: u32,
 }
 
+/// The source folder, and what to copy of it (nothing: all of it).
+fn source(a: &OffloadArgs) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    if let [one] = a.source.as_slice() {
+        if a.only.is_empty() && !one.is_file() {
+            return Ok((absolute(one), Vec::new()));
+        }
+        if !a.only.is_empty() {
+            if one.is_file() {
+                return Err("--only picks from a folder: give the folder as the source".into());
+            }
+            let root = absolute(one);
+            let only = a
+                .only
+                .iter()
+                .map(|p| match p.strip_prefix(&root) {
+                    // A full path (tab completion) works too.
+                    Ok(rel) => rel.to_path_buf(),
+                    Err(_) => p.components().collect(),
+                })
+                .collect();
+            return Ok((root, only));
+        }
+    } else if !a.only.is_empty() {
+        return Err("--only needs one source folder".into());
+    }
+    let mut files = Vec::new();
+    for p in &a.source {
+        if p.is_dir() {
+            return Err(format!(
+                "{} is a folder: offload folders one at a time, or copy parts of one \
+                 with --only",
+                p.display()
+            ));
+        }
+        let p = absolute(p);
+        let missing = |e| format!("cannot read {}: {e}", p.display());
+        p.symlink_metadata().map_err(missing)?;
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else {
+            return Err(format!("{} is not a file", p.display()));
+        };
+        // The folder's real path; the name stays, so a symlink is refused.
+        files.push(std::fs::canonicalize(dir).map_err(missing)?.join(name));
+    }
+    // The deepest folder that holds them all.
+    let root = files[0]
+        .ancestors()
+        .skip(1)
+        .find(|d| files.iter().all(|f| f.starts_with(d)))
+        .filter(|d| d.file_name().is_some() && files.iter().all(|f| same_volume(d, f)))
+        .ok_or("these files are not on one card or drive: offload them separately")?
+        .to_path_buf();
+    let picked = files
+        .iter()
+        .map(|f| f.strip_prefix(&root).expect("inside").to_path_buf())
+        .collect();
+    Ok((root, picked))
+}
+
+#[cfg(unix)]
+fn same_volume(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((a.metadata(), b.symlink_metadata()), (Ok(x), Ok(y)) if x.dev() == y.dev())
+}
+
+/// Files on different drives have no common folder on Windows.
+#[cfg(not(unix))]
+fn same_volume(_: &std::path::Path, _: &std::path::Path) -> bool {
+    true
+}
+
 /// The API request for these arguments. A preset that is a file is sent
 /// inline; a bare name refers to one saved in the daemon.
 pub fn request(a: &OffloadArgs) -> Result<OffloadRequest, String> {
@@ -125,8 +203,10 @@ pub fn request(a: &OffloadArgs) -> Result<OffloadRequest, String> {
             Some(v)
         }
     };
+    let (source, selection) = source(a)?;
     Ok(OffloadRequest {
-        source: absolute(&a.source),
+        source,
+        selection,
         destinations: a
             .dest
             .iter()
@@ -165,10 +245,28 @@ pub fn offload(c: &mut Client, a: OffloadArgs, json: bool) -> ExitCode {
         Ok(r) => r,
         Err(e) => return usage_error(&e, json),
     };
+    // An older daemon (still busy, so not replaced) doesn't know selections
+    // and would copy the whole folder.
+    if !req.selection.is_empty() && !knows_selections(&c.hello.api_version) {
+        return conn::fail(
+            &format!(
+                "the running Wrangle daemon ({}) can't copy single files yet; try again when \
+                 its jobs are done",
+                c.hello.daemon_version
+            ),
+            json,
+        );
+    }
     if a.dry_run {
         return dry_run(c, &req, json);
     }
     follow::start(c, &req, a.detach, json)
+}
+
+/// Selections came with API 1.3.
+fn knows_selections(api: &str) -> bool {
+    let mut v = api.split('.').map(|n| n.parse::<u32>().unwrap_or(0));
+    (v.next().unwrap_or(0), v.next().unwrap_or(0)) >= (1, 3)
 }
 
 fn dry_run(c: &mut Client, req: &OffloadRequest, json: bool) -> ExitCode {
@@ -220,6 +318,9 @@ fn dry_run(c: &mut Client, req: &OffloadRequest, json: bool) -> ExitCode {
         p.files,
         crate::human(p.bytes as f64)
     );
+    if !req.selection.is_empty() {
+        println!("         selected files only: the card will not be SAFE TO FORMAT");
+    }
     println!("will create:");
     for r in &p.roots {
         println!("  {}", r.display());
@@ -295,6 +396,49 @@ mod tests {
         let r = request(&t.a).unwrap();
         assert!(matches!(r.preset, Some(PresetRef::Name(ref n)) if n == "Feature Day"));
         assert_eq!(r.reports, Some(vec![]));
+    }
+
+    #[test]
+    fn files_become_a_selection_of_their_common_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let card = base.join("A001");
+        for f in ["CLIPS/A.MOV", "CLIPS/B.MOV", "AUDIO/C.WAV"] {
+            let p = card.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        }
+        let args = |v: &[&str]| {
+            let mut a = vec!["x".to_string()];
+            a.extend(v.iter().map(|x| match x.strip_prefix('@') {
+                Some(f) => card.join(f).display().to_string(),
+                None => x.to_string(),
+            }));
+            source(&T::parse_from(a).a)
+        };
+        let rel = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+
+        assert_eq!(
+            args(&["@CLIPS/A.MOV"]).unwrap(),
+            (card.join("CLIPS"), rel(&["A.MOV"]))
+        );
+        assert_eq!(
+            args(&["@CLIPS/A.MOV", "@AUDIO/C.WAV"]).unwrap(),
+            (card.clone(), rel(&["CLIPS/A.MOV", "AUDIO/C.WAV"]))
+        );
+        assert_eq!(
+            args(&["@", "--only", "CLIPS/A.MOV", "--only", "@AUDIO"]).unwrap(),
+            (card.join(""), rel(&["CLIPS/A.MOV", "AUDIO"]))
+        );
+        assert_eq!(args(&["@CLIPS"]).unwrap(), (card.join("CLIPS"), rel(&[])));
+        assert!(args(&["@CLIPS", "@AUDIO"]).unwrap_err().contains("--only"));
+        assert!(args(&["@CLIPS/A.MOV", "--only", "x"]).is_err());
+        assert!(args(&["@CLIPS/A.MOV", "@nope.MOV"])
+            .unwrap_err()
+            .contains("cannot read"));
+
+        assert!(knows_selections("1.3.0") && knows_selections("1.12.0"));
+        assert!(!knows_selections("1.2.0"));
     }
 
     #[test]

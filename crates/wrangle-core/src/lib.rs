@@ -117,6 +117,10 @@ impl std::str::FromStr for ExistingFolder {
 pub struct JobSpec {
     /// The folder to offload (e.g. a mounted card `/Volumes/A001`).
     pub source: PathBuf,
+    /// Copy only these files and folders (with everything in them), relative
+    /// to `source`, at the same place in the card folder. Empty: everything.
+    /// A selection never makes the card SAFE TO FORMAT.
+    pub selection: Vec<PathBuf>,
     /// Parent folders; the source is copied into `<dest>/<card name>/`.
     pub destinations: Vec<PathBuf>,
     /// Name of the card folder on every destination. `None`: the source
@@ -170,6 +174,7 @@ impl JobSpec {
     pub fn new(source: impl Into<PathBuf>, destinations: Vec<PathBuf>) -> Self {
         JobSpec {
             source: source.into(),
+            selection: Vec::new(),
             destinations,
             card_name: None,
             mode: VerifyMode::SourceDest,
@@ -442,6 +447,10 @@ pub struct JobReport {
     /// source.
     #[serde(default)]
     pub card_name: Option<String>,
+    /// The files and folders that were asked for, relative to the source,
+    /// when only a part of it was copied. Empty: everything. Since 1.3.
+    #[serde(default)]
+    pub selection: Vec<String>,
     pub mode: VerifyMode,
     pub algos: Vec<HashAlgo>,
     pub outcome: Outcome,

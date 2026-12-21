@@ -219,7 +219,8 @@ fn prepare(
     on_event: &mut dyn FnMut(&Event),
 ) -> Result<Prepared, JobError> {
     on_event(&Event::Stage { stage: Stage::Scan });
-    let scan = scan::scan(&spec.source, &spec.ignore).map_err(PreflightError::Scan)?;
+    let scan = scan::scan_selection(&spec.source, &spec.ignore, &spec.selection)
+        .map_err(PreflightError::Scan)?;
     let total: u64 = scan.files.iter().map(|f| f.size).sum();
     on_event(&Event::Scanned {
         files: scan.files.len(),
@@ -274,7 +275,7 @@ fn prepare(
             examples: source_history.missing.iter().take(10).cloned().collect(),
         });
     }
-    let fingerprint = scan::fingerprint(&scan.files);
+    let fingerprint = scan.fingerprint();
     // Human-error guard (plan §1.3): the same card contents offloaded before.
     let earlier = journal.completed_jobs_with_fingerprint(&fingerprint)?;
     if !earlier.is_empty() && !scan.files.is_empty() {
@@ -364,6 +365,7 @@ pub fn start(
                 unknown_devices_sign_off: spec.unknown_devices_sign_off.clone(),
                 card_name: spec.card_name.clone(),
                 report_formats: spec.report_formats.clone(),
+                selection: spec.selection.clone(),
             },
         },
         dests: plan
@@ -572,14 +574,19 @@ pub fn resume_moved(
     let _claim = FolderClaim::take(&roots)?;
 
     on_event(&Event::Stage { stage: Stage::Scan });
-    let scan = scan::scan(&data.job.source, &data.job.ignore).map_err(|e| {
+    let scan = scan::scan_selection(
+        &data.job.source,
+        &data.job.ignore,
+        &data.job.options.selection,
+    )
+    .map_err(|e| {
         JobError::CannotResume(format!(
             "source {} is not available ({e}); re-insert the card, or if it is mounted \
              at another path now, resume with --source <path>",
             data.job.source.display()
         ))
     })?;
-    if scan::fingerprint(&scan.files) != data.job.fingerprint {
+    if scan.fingerprint() != data.job.fingerprint {
         return Err(JobError::CannotResume(format!(
             "{} is not the card this job copied: its files changed since the job started. \
              Insert that card to resume, or start a new offload for this one",
@@ -906,8 +913,12 @@ fn report(ctx: &Ctx, scan: &Scan, mut warnings: Vec<Warning>) -> JobReport {
         .iter()
         .map(|d| io.devices(&d.root).ok())
         .collect();
-    let unchanged = match scan::scan(&data.job.source, &data.job.ignore) {
-        Ok(now) if scan::fingerprint(&now.files) == data.job.fingerprint => Ok(()),
+    let unchanged = match scan::scan_selection(
+        &data.job.source,
+        &data.job.ignore,
+        &data.job.options.selection,
+    ) {
+        Ok(now) if now.fingerprint() == data.job.fingerprint => Ok(()),
         Ok(_) => Err("the source changed since it was scanned".to_string()),
         Err(e) => Err(format!("the source can no longer be read: {e}")),
     };
@@ -1005,6 +1016,13 @@ fn report(ctx: &Ctx, scan: &Scan, mut warnings: Vec<Warning>) -> JobReport {
         wrangle_version: env!("CARGO_PKG_VERSION").to_string(),
         source: data.job.source.clone(),
         card_name: data.job.options.card_name.clone(),
+        selection: data
+            .job
+            .options
+            .selection
+            .iter()
+            .map(|p| show_rel(p))
+            .collect(),
         mode,
         algos: data.job.algos.clone(),
         outcome,

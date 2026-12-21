@@ -454,7 +454,7 @@ pub(crate) fn preflight(
                     root = root.with_file_name(suffixed.clone().expect("taken name has a suffix"))
                 }
                 ExistingFolder::Merge => {
-                    existing = merge_check(&root, scan, &spec.ignore)?;
+                    existing = merge_check(&root, &source, scan, &spec.ignore)?;
                     let n = existing.iter().filter(|&&e| e).count();
                     warnings.push(Warning::Merging {
                         root: root.clone(),
@@ -620,7 +620,17 @@ fn free_suffix(parents: &[PathBuf], name: &OsStr) -> Option<OsString> {
 /// holds another card: a file this card doesn't have, or one of a different
 /// size. Cards that mount with the same name (`Untitled`, `NO NAME`,
 /// `EOS_DIGITAL`) must never end up in one folder.
-fn merge_check(root: &Path, scan: &Scan, ignore: &[String]) -> Result<Vec<bool>, PreflightError> {
+///
+/// When only a selection is copied, the folder may hold more of the same card
+/// (an earlier selection, or all of it), so its files are compared with the
+/// source itself. A copied history that was started on its own here (an
+/// earlier selection) can't take over the card's: refused as well.
+fn merge_check(
+    root: &Path,
+    source: &Path,
+    scan: &Scan,
+    ignore: &[String],
+) -> Result<Vec<bool>, PreflightError> {
     let conflict = |path: PathBuf, reason: &str| PreflightError::MergeConflict {
         path,
         reason: reason.to_string(),
@@ -635,6 +645,12 @@ fn merge_check(root: &Path, scan: &Scan, ignore: &[String]) -> Result<Vec<bool>,
         .iter()
         .map(|f| (f.rel.as_path(), f.size))
         .collect();
+    let on_card = |rel: &Path| {
+        card.get(rel).copied().or_else(|| {
+            let m = source.join(rel).symlink_metadata().ok()?;
+            (scan.partial && m.is_file()).then_some(m.len())
+        })
+    };
     for f in &there.files {
         // The MHL history is extended by every offload; temp files are
         // leftovers of an interrupted copy.
@@ -648,9 +664,9 @@ fn merge_check(root: &Path, scan: &Scan, ignore: &[String]) -> Result<Vec<bool>,
         if ours {
             continue;
         }
-        let other = match card.get(f.rel.as_path()) {
+        let other = match on_card(&f.rel) {
             None => "is not on this card",
-            Some(&size) if size != f.size => "has a different size on this card",
+            Some(size) if size != f.size => "has a different size on this card",
             Some(_) => continue,
         };
         return Err(conflict(
@@ -661,6 +677,24 @@ fn merge_check(root: &Path, scan: &Scan, ignore: &[String]) -> Result<Vec<bool>,
                 f.rel.display()
             ),
         ));
+    }
+    for f in &scan.files {
+        let is_chain = crate::mhl::in_ascmhl(&f.rel)
+            && f.rel
+                .file_name()
+                .is_some_and(|n| n == wrangle_mhl::CHAIN_FILE);
+        let (src, dst) = (source.join(&f.rel), root.join(&f.rel));
+        if is_chain
+            && dst.is_file()
+            && !same_bytes(&src, &dst)
+            && !crate::mhl::chain_grew_from(&f.rel, &src, &dst)
+        {
+            return Err(conflict(
+                root.to_path_buf(),
+                "it has an MHL history of its own, not the one on this card (selected files \
+                 were copied there before?). Use --name or --existing suffix for a new folder",
+            ));
+        }
     }
     for d in &scan.dirs {
         let p = root.join(d);
@@ -681,6 +715,10 @@ fn merge_check(root: &Path, scan: &Scan, ignore: &[String]) -> Result<Vec<bool>,
             }
         })
         .collect()
+}
+
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 /// Writes and deletes a probe file (plan §5.1). The name is unique per

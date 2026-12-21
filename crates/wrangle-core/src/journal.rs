@@ -192,6 +192,9 @@ pub struct JobOptions {
     /// Report formats written when the job ends (see `JobSpec`).
     #[serde(default)]
     pub report_formats: Option<Vec<String>>,
+    /// Only these parts of the source are copied (see `JobSpec`).
+    #[serde(default)]
+    pub selection: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]

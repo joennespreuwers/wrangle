@@ -6,7 +6,7 @@ import Foundation
 
 public enum WrangleAPI {
     /// The API version these types implement.
-    public static let version = "1.2.0"
+    public static let version = "1.3.0"
 }
 
 /// A daemon method with its parameter and result types.
@@ -1121,6 +1121,9 @@ public struct JobReport: Codable, Sendable, Equatable {
     /// The card folder's name, when it was given instead of taken from the
     /// source.
     public var cardName: String?
+    /// The files and folders that were asked for, relative to the source,
+    /// when only a part of it was copied. Empty: everything. Since 1.3.
+    public var selection: [String]
     public var mode: VerifyMode
     public var algos: [HashAlgo]
     public var outcome: Outcome
@@ -1149,11 +1152,12 @@ public struct JobReport: Codable, Sendable, Equatable {
     /// Times of this run (a resumed job only counts the resumed part).
     public var timings: Timings
 
-    public init(jobId: String, wrangleVersion: String, source: String, cardName: String? = nil, mode: VerifyMode, algos: [HashAlgo], outcome: Outcome, safeToFormat: SafeToFormat, sourceHistories: [String], createdUnix: Int64, finishedUnix: Int64, tokens: [String: String], reason: String? = nil, totalBytes: UInt64, files: [FileResult], destinations: [DestinationResult], ignored: [String], symlinks: [String], warnings: [Warning], cacheBypass: [CacheBypass], timings: Timings) {
+    public init(jobId: String, wrangleVersion: String, source: String, cardName: String? = nil, selection: [String] = [], mode: VerifyMode, algos: [HashAlgo], outcome: Outcome, safeToFormat: SafeToFormat, sourceHistories: [String], createdUnix: Int64, finishedUnix: Int64, tokens: [String: String], reason: String? = nil, totalBytes: UInt64, files: [FileResult], destinations: [DestinationResult], ignored: [String], symlinks: [String], warnings: [Warning], cacheBypass: [CacheBypass], timings: Timings) {
         self.jobId = jobId
         self.wrangleVersion = wrangleVersion
         self.source = source
         self.cardName = cardName
+        self.selection = selection
         self.mode = mode
         self.algos = algos
         self.outcome = outcome
@@ -1178,6 +1182,7 @@ public struct JobReport: Codable, Sendable, Equatable {
         case wrangleVersion = "wrangle_version"
         case source = "source"
         case cardName = "card_name"
+        case selection = "selection"
         case mode = "mode"
         case algos = "algos"
         case outcome = "outcome"
@@ -1203,6 +1208,7 @@ public struct JobReport: Codable, Sendable, Equatable {
         self.wrangleVersion = try c.decode(String.self, forKey: .wrangleVersion)
         self.source = try c.decode(String.self, forKey: .source)
         self.cardName = try c.decodeIfPresent(String.self, forKey: .cardName)
+        self.selection = try c.decodeIfPresent([String].self, forKey: .selection) ?? []
         self.mode = try c.decode(VerifyMode.self, forKey: .mode)
         self.algos = try c.decode([HashAlgo].self, forKey: .algos)
         self.outcome = try c.decode(Outcome.self, forKey: .outcome)
@@ -1329,6 +1335,12 @@ public struct MovedDestination: Codable, Sendable, Equatable {
 public struct OffloadRequest: Codable, Sendable, Equatable {
     /// The card or folder to offload. Absolute.
     public var source: String
+    /// Copy only these files and folders (with everything in them), relative
+    /// to `source`; they keep their place in the card folder. Empty:
+    /// everything. The verdict of such a job is never SAFE TO FORMAT. Since
+    /// 1.3: an older daemon ignores this field and copies the whole source,
+    /// so check `api_version` first.
+    public var selection: [String]
     /// Destinations, after the preset's own.
     public var destinations: [PresetDest]
     /// Name of the card folder on every destination, e.g. `A001` for a card
@@ -1358,8 +1370,9 @@ public struct OffloadRequest: Codable, Sendable, Equatable {
     /// I/O buffer size in MiB (1–256). Default 8.
     public var chunkMib: UInt32?
 
-    public init(source: String, destinations: [PresetDest] = [], cardName: String? = nil, preset: PresetRef? = nil, path: String? = nil, tokens: [String: String] = [:], date: String? = nil, mode: VerifyMode? = nil, hash: [HashAlgo]? = nil, copies: UInt32? = nil, legacyMhl: Bool = false, existing: ExistingFolder? = nil, unknownDevicesSignOff: String? = nil, reports: [ReportFormat]? = nil, chunkMib: UInt32? = nil) {
+    public init(source: String, selection: [String] = [], destinations: [PresetDest] = [], cardName: String? = nil, preset: PresetRef? = nil, path: String? = nil, tokens: [String: String] = [:], date: String? = nil, mode: VerifyMode? = nil, hash: [HashAlgo]? = nil, copies: UInt32? = nil, legacyMhl: Bool = false, existing: ExistingFolder? = nil, unknownDevicesSignOff: String? = nil, reports: [ReportFormat]? = nil, chunkMib: UInt32? = nil) {
         self.source = source
+        self.selection = selection
         self.destinations = destinations
         self.cardName = cardName
         self.preset = preset
@@ -1378,6 +1391,7 @@ public struct OffloadRequest: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case source = "source"
+        case selection = "selection"
         case destinations = "destinations"
         case cardName = "card_name"
         case preset = "preset"
@@ -1397,6 +1411,7 @@ public struct OffloadRequest: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.source = try c.decode(String.self, forKey: .source)
+        self.selection = try c.decodeIfPresent([String].self, forKey: .selection) ?? []
         self.destinations = try c.decodeIfPresent([PresetDest].self, forKey: .destinations) ?? []
         self.cardName = try c.decodeIfPresent(String.self, forKey: .cardName)
         self.preset = try c.decodeIfPresent(PresetRef.self, forKey: .preset)

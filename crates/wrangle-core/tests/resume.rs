@@ -604,3 +604,29 @@ fn resume_follows_a_card_and_a_drive_at_new_paths() {
         fs::canonicalize(&drive2).unwrap().join("A002")
     );
 }
+
+#[test]
+fn a_paused_selection_resumes_with_only_its_files() {
+    let f = fixture();
+    let mut j = journal(&f);
+    let mut names: Vec<_> = fs::read_dir(f.src.join("CLIPS"))
+        .unwrap()
+        .map(|e| PathBuf::from("CLIPS").join(e.unwrap().file_name()))
+        .collect();
+    names.sort();
+    names.truncate(3);
+    let mut s = spec(&f);
+    s.selection = names.clone();
+    let r1 = wrangle_core::start(&s, &mut j, &pausing_opts(1), &mut |_| {}).unwrap();
+    assert_eq!(r1.outcome, Outcome::Paused);
+
+    // Another file on the card changes nothing for the selected ones.
+    fs::write(f.src.join("CLIPS/LATER.MOV"), b"new").unwrap();
+    drop(j);
+    let mut j = journal(&f);
+    let r2 = wrangle_core::resume(&r1.job_id, &mut j, &opts(), &mut |_| {}).unwrap();
+    assert_eq!(r2.outcome, Outcome::Verified, "{:#?}", r2.files);
+    assert_eq!(r2.files.len(), 3);
+    assert!(!r2.safe_to_format.safe);
+    assert_eq!(fs::read_dir(f.d1.join("A002/CLIPS")).unwrap().count(), 3);
+}

@@ -26,6 +26,9 @@ what is really on the media, writes ASC MHL, and tells you when the card is
   *different* card (two cards both called `Untitled`) is refused, never
   mixed. `--existing suffix` copies into `A001_2` instead (the same name on
   every drive); `--existing fail` refuses.
+- Copies single files or folders too (`--only`, or just name the files), with
+  the same verification and MHL. The rest of the card can be added later. A
+  partial copy is never reported SAFE TO FORMAT.
 
 **Verify**
 
@@ -99,7 +102,7 @@ what is really on the media, writes ASC MHL, and tells you when the card is
   `wrangle watch <job>` picks one up again.
 - The CLI and the upcoming macOS app use the same
   [daemon API](https://github.com/joennespreuwers/wrangle/blob/main/docs/API.md)
-  (JSON-RPC, version 1.2, generated Swift types). It only grows: a client
+  (JSON-RPC, version 1.3, generated Swift types). It only grows: a client
   written for 1.0 keeps working. Your own tools can use it too.
 
 ## Usage
@@ -107,6 +110,8 @@ what is really on the media, writes ASC MHL, and tells you when the card is
 ```bash
 wrangle offload /Volumes/A001 --dest /Volumes/SHUTTLE_1 --dest /Volumes/RAID_01
 wrangle offload /Volumes/Untitled --name A001 --dest /Volumes/RAID_01
+wrangle offload /Volumes/A001/CLIPS/A001C003.MOV --dest /Volumes/RAID_01   # one or more files
+wrangle offload /Volumes/A001 --only CLIPS/A001C003.MOV --dest /Volumes/RAID_01   # same, in the card's own folders
 wrangle offload /Volumes/A001 --preset feature.toml --date 2026-12-03 --dry-run
 wrangle offload /Volumes/A001 --dest /Volumes/RAID_01 --detach   # start, return at once
 wrangle watch <job-id>           # follow a running job (or see how it ended)
@@ -136,12 +141,31 @@ including where Wrangle is slower, are in
 
 ## Install
 
+Download a build for macOS (Apple Silicon and Intel), Linux (x86-64 and ARM,
+any distribution) or Windows from the
+[releases page](https://github.com/joennespreuwers/wrangle/releases), and
+unpack it anywhere. Or, with Rust installed:
+
 ```bash
 cargo install wrangle
 ```
 
-This installs both `wrangle` and the daemon, `wrangled`. Keep them in the
-same folder, because the CLI starts the `wrangled` next to it.
+Both give you `wrangle` and the daemon, `wrangled`. Keep them in the same
+folder, because the CLI starts the `wrangled` next to it.
+
+The builds are not signed by Apple or Microsoft yet. If macOS blocks them
+after a download in a browser, clear the quarantine flag in the unpacked
+folder:
+
+```bash
+xattr -d com.apple.quarantine wrangle wrangled
+```
+
+To check that a download was built from this repository:
+
+```bash
+gh attestation verify <file> --repo joennespreuwers/wrangle
+```
 
 Or build from source:
 

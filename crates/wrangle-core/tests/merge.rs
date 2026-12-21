@@ -292,3 +292,170 @@ fn a_named_card_lands_in_that_folder_and_merges_there_again() {
     let e = run(&f, &mut j, &s).0.unwrap_err();
     assert!(e.to_string().contains("bad card name"), "{e}");
 }
+
+fn selection(f: &Fixture, only: &[&str]) -> JobSpec {
+    let mut s = spec(f);
+    s.selection = only.iter().map(PathBuf::from).collect();
+    s
+}
+
+#[test]
+fn a_selection_copies_only_those_files_and_is_never_safe() {
+    let f = fixture();
+    let mut j = Journal::in_memory().unwrap();
+    let (r, created) = run(&f, &mut j, &selection(&f, &[CLIPS[1]]));
+    let r = r.unwrap();
+    assert_eq!(r.outcome, Outcome::Verified);
+    assert_eq!(created, 2, "one file, two drives");
+    assert_eq!(r.selection, [CLIPS[1]]);
+    assert_eq!(r.safe_to_format.counted_copies, 2);
+    assert!(!r.safe_to_format.safe);
+    assert_eq!(r.safe_to_format.reasons.len(), 1, "{:?}", r.safe_to_format);
+    assert!(r.safe_to_format.reasons[0].contains("not the whole card"));
+    let root = f.d1.join("B001");
+    assert_eq!(
+        fs::read(root.join(CLIPS[1])).unwrap(),
+        fs::read(f.src.join(CLIPS[1])).unwrap()
+    );
+    assert!(!root.join(CLIPS[0]).exists() && !root.join(CLIPS[2]).exists());
+    assert_mhl_clean(&root);
+
+    // Everything selected is still a selection.
+    let (r, _) = run(
+        &f,
+        &mut j,
+        &selection(&f, &["CLIPS", "CLIPS/B001C001.MOV", "B001.XML"]),
+    );
+    let r = r.unwrap();
+    assert_eq!(
+        r.files.len(),
+        3,
+        "a file inside a selected folder counts once"
+    );
+    assert!(!r.safe_to_format.safe);
+    assert!(
+        !r.warnings
+            .iter()
+            .any(|w| matches!(w, Warning::AlreadyOffloaded { .. })),
+        "another selection is another job"
+    );
+}
+
+#[test]
+fn selections_and_then_the_whole_card_merge_into_one_folder() {
+    let f = fixture();
+    let mut j = Journal::in_memory().unwrap();
+    for c in [CLIPS[0], CLIPS[2]] {
+        let (r, created) = run(&f, &mut j, &selection(&f, &[c]));
+        assert_eq!(r.unwrap().outcome, Outcome::Verified);
+        assert_eq!(created, 2);
+        assert_mhl_clean(&f.d1.join("B001"));
+    }
+    let (r, created) = run(&f, &mut j, &spec(&f));
+    let r = r.unwrap();
+    assert_eq!(created, 2, "only the clip that was missing");
+    assert!(r.safe_to_format.safe, "{:?}", r.safe_to_format);
+    assert_mhl_clean(&f.d1.join("B001"));
+
+    // One clip again, into the complete folder.
+    let (r, created) = run(&f, &mut j, &selection(&f, &[CLIPS[0]]));
+    assert_eq!(r.unwrap().outcome, Outcome::Verified);
+    assert_eq!(created, 0);
+    assert_mhl_clean(&f.d1.join("B001"));
+}
+
+#[test]
+fn a_selection_never_goes_into_another_cards_folder() {
+    let f = fixture();
+    let mut j = Journal::in_memory().unwrap();
+    for (name, size) in [("CLIPS/OTHER.MOV", 10), (CLIPS[1], 10)] {
+        let other = f.d1.join("B001").join(name);
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, pattern(size, 7)).unwrap();
+        let (r, created) = run(&f, &mut j, &selection(&f, &[CLIPS[0]]));
+        assert!(
+            matches!(
+                r,
+                Err(JobError::Preflight(PreflightError::MergeConflict { .. }))
+            ),
+            "{name}"
+        );
+        assert_eq!(created, 0);
+        fs::remove_file(other).unwrap();
+    }
+}
+
+#[test]
+fn a_selection_must_be_plain_paths_that_exist_on_the_card() {
+    let f = fixture();
+    fs::write(f.base.join("secret.txt"), b"x").unwrap();
+    fs::write(f.src.join(".DS_Store"), b"x").unwrap();
+    let mut j = Journal::in_memory().unwrap();
+    let outside = f.base.join("secret.txt").display().to_string();
+    let mut bad = vec![
+        "../secret.txt",
+        "",
+        ".",
+        "CLIPS/NOPE.MOV",
+        ".DS_Store",
+        &outside,
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&f.base, f.src.join("LINK")).unwrap();
+        bad.extend(["LINK", "LINK/secret.txt"]);
+    }
+    for b in bad {
+        let (r, _) = run(&f, &mut j, &selection(&f, &[CLIPS[0], b]));
+        assert!(
+            matches!(r, Err(JobError::Preflight(PreflightError::Scan(_)))),
+            "{b:?}"
+        );
+    }
+    assert!(!f.d1.join("B001").exists(), "nothing written");
+}
+
+/// The card carries an MHL history (written by an offload to it).
+#[test]
+fn selected_files_are_checked_against_the_cards_history() {
+    let f = fixture();
+    let mut j = Journal::in_memory().unwrap();
+    run(&f, &mut j, &spec(&f)).0.unwrap();
+    // The copy on SSD_1 is now the source, with its history.
+    let mut g = fixture();
+    g.src = g.base.join("SHUTTLE");
+    fs::rename(f.d1.join("B001"), &g.src).unwrap();
+    let mut only = selection(&g, &[CLIPS[0]]);
+    only.card_name = Some("B001".into());
+    let (r, _) = run(&g, &mut j, &only);
+    let r = r.unwrap();
+    assert_eq!(r.outcome, Outcome::Verified);
+    assert_eq!(r.source_histories, ["."]);
+    assert!(
+        !r.warnings
+            .iter()
+            .any(|w| matches!(w, Warning::MissingFromHistory { .. })),
+        "the other files were left out on purpose"
+    );
+    assert_mhl_clean(&g.d1.join("B001"));
+
+    // The folder now has its own history: the card's can't replace it.
+    let mut all = spec(&g);
+    all.card_name = Some("B001".into());
+    match run(&g, &mut j, &all).0 {
+        Err(JobError::Preflight(PreflightError::MergeConflict { reason, .. })) => {
+            assert!(reason.contains("history of its own"), "{reason}")
+        }
+        r => panic!("{r:?}"),
+    }
+
+    // A clip that no longer matches the recorded hash fails.
+    let clip = g.src.join(CLIPS[1]);
+    let mut b = fs::read(&clip).unwrap();
+    b[5] ^= 1;
+    fs::write(&clip, b).unwrap();
+    let mut only = selection(&g, &[CLIPS[1]]);
+    only.card_name = Some("NEW".into());
+    let r = run(&g, &mut j, &only).0.unwrap();
+    assert_eq!(r.outcome, Outcome::Failed);
+}

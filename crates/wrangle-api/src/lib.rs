@@ -29,7 +29,7 @@ use serde_json::Value;
 
 /// The API version this crate implements. Frozen at 1.0.0; afterwards only
 /// additive changes (minor) or fixes (patch).
-pub const API_VERSION: &str = "1.2.0";
+pub const API_VERSION: &str = "1.3.0";
 
 /// The major version of an `x.y.z` string.
 pub fn major(version: &str) -> Option<u64> {

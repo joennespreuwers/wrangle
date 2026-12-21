@@ -325,6 +325,13 @@ pub enum PresetRef {
 pub struct OffloadRequest {
     /// The card or folder to offload. Absolute.
     pub source: PathBuf,
+    /// Copy only these files and folders (with everything in them), relative
+    /// to `source`; they keep their place in the card folder. Empty:
+    /// everything. The verdict of such a job is never SAFE TO FORMAT. Since
+    /// 1.3: an older daemon ignores this field and copies the whole source,
+    /// so check `api_version` first.
+    #[serde(default)]
+    pub selection: Vec<PathBuf>,
     /// Destinations, after the preset's own.
     #[serde(default)]
     pub destinations: Vec<PresetDest>,

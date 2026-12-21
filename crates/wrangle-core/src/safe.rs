@@ -8,6 +8,7 @@
 //!   report) that they are separate drives; a disk image counts as the drive
 //!   that holds it, and as every drive when that one can't be found; a copy
 //!   on the card's own device does not count),
+//! * the whole source was copied, not a selection of it,
 //! * every file of the scan verified on each counted copy, zero failures
 //!   anywhere,
 //! * an MHL generation written on each counted copy,
@@ -132,6 +133,9 @@ pub(crate) fn evaluate(
     let mut on_sign_off = Vec::new();
     let mut reasons = Vec::new();
 
+    if !data.job.options.selection.is_empty() {
+        reasons.push("only selected files were copied, not the whole card".to_string());
+    }
     match &ctx.stop {
         Some(StopReason::Cancelled) => reasons.push("the job was cancelled".to_string()),
         Some(StopReason::Paused(r)) => reasons.push(format!("the job is not finished ({r})")),

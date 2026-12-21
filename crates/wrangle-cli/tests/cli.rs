@@ -393,3 +393,32 @@ fn drive_ids(v: &Value, out: &mut std::collections::BTreeSet<String>) {
         _ => {}
     }
 }
+
+#[test]
+fn single_files_are_offloaded_verified_and_never_safe() {
+    let e = Env::new();
+    let src = e.card("A001", 4, 10_000);
+    let (a, b) = (e.dest("a"), e.dest("b"));
+    let clip = |i: usize| src.join(format!("CLIPS/C{i:03}.MOV"));
+
+    // Files: a folder named after the one that holds them.
+    let (c0, c1) = (clip(0), clip(1));
+    let (code, v) = e.json(&["offload", s(&c0), s(&c1), "-d", s(&a), "-d", s(&b)]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["outcome"], "verified");
+    assert_eq!(v["safe_to_format"]["safe"], false);
+    assert_eq!(v["files"].as_array().unwrap().len(), 2);
+    assert!(b.join("CLIPS/C001.MOV").is_file() && !b.join("CLIPS/C002.MOV").exists());
+
+    // --only keeps the card's structure.
+    let (code, v) = e.json(&["offload", s(&src), "--only", "CLIPS/C002.MOV", "-d", s(&a)]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["selection"][0], "CLIPS/C002.MOV");
+    assert!(a.join("A001/CLIPS/C002.MOV").is_file());
+    assert!(!a.join("A001/CLIPS/C000.MOV").exists());
+
+    let (code, v) = e.json(&["offload", s(&src), "--only", "nope", "-d", s(&a)]);
+    assert_eq!((code, &v["kind"]), (4, &Value::from("scan")), "{v}");
+    let (code, _) = e.json(&["offload", s(&src), s(&c0), "-d", s(&a)]);
+    assert_eq!(code, 1, "a folder and a file");
+}

@@ -71,6 +71,11 @@ fn history_roots(scan: &Scan, source: &Path) -> Vec<PathBuf> {
         .filter(|d| !in_ascmhl(d.parent().unwrap_or(Path::new(""))))
         .map(|d| d.parent().unwrap_or(Path::new("")).to_path_buf())
         .collect();
+    for r in &scan.histories_above {
+        if !roots.contains(r) {
+            roots.push(r.clone());
+        }
+    }
     if source.join(ASCMHL_FOLDER).is_dir() && !roots.iter().any(|r| r.as_os_str().is_empty()) {
         roots.push(PathBuf::new());
     }
@@ -150,6 +155,10 @@ impl SourceHistory {
                     }
                 }
             }
+        }
+        if scan.partial {
+            // A selection leaves files out on purpose.
+            missing.clear();
         }
         missing.sort();
         Ok(SourceHistory {

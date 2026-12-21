@@ -278,6 +278,9 @@ pub fn txt(r: &JobReport, m: &Meta) -> String {
     };
     kv(&mut o, "Job id", &r.job_id);
     kv(&mut o, "Source", &r.source.display().to_string());
+    if !r.selection.is_empty() {
+        kv(&mut o, "Selection", &r.selection.join(", "));
+    }
     kv(&mut o, "Created", &local_time(r.created_unix));
     kv(&mut o, "Finished", &local_time(r.finished_unix));
     kv(&mut o, "Report written", &m.written);

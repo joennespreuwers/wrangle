@@ -143,6 +143,7 @@ pub fn resolve(
 
     let mut spec = JobSpec::new(&req.source, dests);
     spec.card_name = req.card_name.clone();
+    spec.selection = req.selection.clone();
     spec.subfolder = subfolders[0].clone();
     if per_dest {
         spec.subfolders = subfolders;
@@ -185,14 +186,16 @@ pub fn resolve(
         return Err("copies must be at least 1".into());
     }
     spec.min_copies = copies;
-    if copies > spec.destinations.len() {
+    // A selection is never SAFE TO FORMAT; its verdict says so.
+    let whole_card = spec.selection.is_empty();
+    if whole_card && copies > spec.destinations.len() {
         notes.push(format!(
             "{copies} copies are needed but there are only {} destination(s): \
              the card will not be SAFE TO FORMAT",
             spec.destinations.len()
         ));
     }
-    if spec.mode == VerifyMode::Inline {
+    if whole_card && spec.mode == VerifyMode::Inline {
         notes.push(
             "inline mode does not read the copies back: the card will not be SAFE TO FORMAT".into(),
         );

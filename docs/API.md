@@ -40,6 +40,7 @@ have yet fails with `METHOD_NOT_FOUND` (-32601).
 | 1.0.0 | 0.2.0 | The first frozen version. |
 | 1.1.0 | 0.3.0 | `verify.cancel` and the verify state `cancelled`; `card_name` in `OffloadRequest` and `JobReport`; the `slow_drive` warning; the refusal `bad_card_name`; the device kind `virtual_disk`. |
 | 1.2.0 | 0.3.1 | `job.resume` takes `ResumeParams`: `source` and `moved_destinations` for a card or drive that is mounted at another path now (a `JobRef` is still valid). The warnings `empty_source` and `special_files_skipped`; the refusal `unrecordable_names`. |
+| 1.3.0 | 0.4.0 | `selection` in `OffloadRequest` and `JobReport`: copy single files or folders of a source. |
 
 ## Connecting
 
@@ -124,6 +125,11 @@ differ. Any other method called before the handshake also fails with
 `OffloadRequest` mirrors the flags of `wrangle offload` one to one:
 
 - `source`
+- `selection`: copy only these files and folders, relative to `source`, e.g.
+  `["CLIPS/A001C003.MOV"]`. They keep their place in the card folder, and the
+  verdict is never SAFE TO FORMAT. Leave it out to copy everything. Since
+  1.3: **an older daemon ignores the field and copies the whole source**, so
+  check `api_version` from `api.hello` before you send it.
 - `destinations`: paths, or `{volume, uuid, path}` drive references
 - `card_name`: the card folder's name on the destinations, for a card that
   mounts as `Untitled`. It is also the label for the preset's card rules and
